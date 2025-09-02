@@ -1,0 +1,51 @@
+{
+  "name": "mind-sight",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MindSight - AI Conversation Analysis Desktop App with CUDA-Accelerated NLP",
+  "author": "J. Michaels <sanchez314c@github.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sanchez314c/mind-sight"
+  },
+  "bugs": {
+    "url": "https://github.com/sanchez314c/mind-sight/issues"
+  },
+  "homepage": "https://github.com/sanchez314c/mind-sight#readme",
+  "keywords": [
+    "electron",
+    "ai",
+    "nlp",
+    "sentiment-analysis",
+    "semantic-search",
+    "claude",
+    "chatgpt",
+    "conversation-analysis",
+    "faiss",
+    "cuda",
+    "gpu"
+  ],
+  "workspaces": [
+    "electron",
+    "renderer",
+    "shared"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspaces --if-present",
+    "build": "npm run build --workspaces --if-present",
+    "package": "npm run package --workspace=electron",
+    "clean": "rm -rf node_modules */node_modules */dist */build .turbo",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present"
+  },
+  "devDependencies": {
+    "turbo": "^1.11.0",
+    "typescript": "^5.3.0"
+  },
+  "engines": {
+    "node": ">=18.0.0",
+    "npm": ">=9.0.0"
+  }
+}

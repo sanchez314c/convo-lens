@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "Node16",
+    "lib": ["ES2022"],
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "moduleResolution": "Node16",
+    "composite": true
+  },
+  "references": [{ "path": "./electron" }, { "path": "./renderer" }],
+  "exclude": ["node_modules", "dist", "build", ".turbo"]
+}
