@@ -1,0 +1,116 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+.next/
+out/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+*.so
+.venv/
+venv/
+ENV/
+
+# Data
+data/*.db
+data/*.index
+data/*.json
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Turbo
+.turbo/
+
+# Electron
+release/
+*.asar
+
+# Test
+coverage/
+
+# ML models cache
+ml-service/models/
+backend-python/models/
+backend-python/.cache/
+*.bin
+*.onnx
+*.pt
+*.pth
+
+# Archive
+archive/*.zip
+archive/*.tar.gz
+
+# OS junk
+*~
+.fuse_hidden*
+.Trashes
+.nfs*
+.car
+._*
+
+# Legacy directory (keep folder, ignore contents)
+legacy/**
+!legacy/.gitkeep
+
+# Temporary files
+*.tmp
+*.bak
+*.backup.*
+*.swp
+*.swo
+*.backup.*
+
+# Package manager locks (keep package-lock.json)
+*.lock
+yarn.lock
+pnpm-lock.yaml
+
+# Electron-builder
+electron-builder.yml
+builder-effective-config.yaml
+
+# App packaging
+*.dmg
+*.exe
+*.AppImage
+*.deb
+*.rpm
+*.snap
+
+# Coverage
+.nyc_output/
+test-results/
+
+# Database
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+data_library/

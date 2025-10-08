@@ -1,0 +1,42 @@
+# MindSight Python Microservice Dependencies
+# CUDA-accelerated NLP services for conversation analysis
+
+# =============================================================================
+# Core Framework
+# =============================================================================
+fastapi==0.109.0
+uvicorn[standard]==0.27.0
+pydantic==2.5.3
+pydantic-settings==2.1.0
+
+# =============================================================================
+# NLP / ML (with CUDA support)
+# =============================================================================
+torch>=2.1.0
+sentence-transformers>=2.3.0
+transformers>=4.36.0
+spacy>=3.7.0
+
+# =============================================================================
+# Semantic Search
+# =============================================================================
+faiss-cpu>=1.7.4  # Use faiss-gpu for CUDA: pip install faiss-gpu
+# faiss-gpu>=1.7.4  # Uncomment for CUDA support
+
+# =============================================================================
+# Data Processing
+# =============================================================================
+numpy>=1.24.0
+pandas>=2.1.0
+
+# =============================================================================
+# Utilities
+# =============================================================================
+python-multipart>=0.0.6
+# loguru removed — all modules use stdlib logging
+
+# =============================================================================
+# spaCy Language Models (install separately)
+# =============================================================================
+# python -m spacy download en_core_web_sm
+# python -m spacy download en_core_web_trf  # For transformer-based accuracy

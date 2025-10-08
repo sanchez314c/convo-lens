@@ -1,0 +1,1806 @@
+// =============================================================================
+// ConvoLens - Renderer Application (v2.0)
+// Database-backed client with async IPC queries. No embedded parsers.
+// All parsing and indexing happens in the main process via SQLite + FTS5.
+// Runs in Electron renderer with contextIsolation.
+// =============================================================================
+
+(function () {
+  'use strict';
+
+  // --- Utility Functions -----------------------------------------------------
+
+  let _idCounter = 0;
+
+  function generateId() {
+    return 'cv_' + Date.now().toString(36) + '_' + (++_idCounter).toString(36);
+  }
+
+  function escapeHtml(str) {
+    if (!str) return '';
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#039;');
+  }
+
+  function truncate(str, len) {
+    if (!str) return '';
+    if (str.length <= len) return str;
+    return str.slice(0, len) + '\u2026';
+  }
+
+  function formatDate(isoString) {
+    if (!isoString) return '';
+    try {
+      var d = new Date(isoString);
+      if (isNaN(d.getTime())) return '';
+      var months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+      return months[d.getMonth()] + ' ' + d.getDate() + ', ' + d.getFullYear();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function formatTime(isoString) {
+    if (!isoString) return '';
+    try {
+      var d = new Date(isoString);
+      if (isNaN(d.getTime())) return '';
+      var hours = d.getHours();
+      var minutes = d.getMinutes().toString().padStart(2, '0');
+      var ampm = hours >= 12 ? 'PM' : 'AM';
+      hours = hours % 12 || 12;
+      return hours + ':' + minutes + ' ' + ampm;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function formatDuration(startISO, endISO) {
+    if (!startISO || !endISO) return '';
+    try {
+      var ms = new Date(endISO).getTime() - new Date(startISO).getTime();
+      if (isNaN(ms) || ms < 0) return '';
+      if (ms < 1000) return ms + 'ms';
+      return (ms / 1000).toFixed(1) + 's';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function highlightText(text, query) {
+    if (!query || !text) return escapeHtml(text);
+    var escaped = escapeHtml(text);
+    var terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    var result = escaped;
+    for (var i = 0; i < terms.length; i++) {
+      var escapedTerm = terms[i].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      var regex = new RegExp('(' + escapedTerm + ')', 'gi');
+      result = result.replace(regex, '<mark>$1</mark>');
+    }
+    return result;
+  }
+
+  function debounce(fn, ms) {
+    var timer = null;
+    return function () {
+      var args = arguments;
+      var self = this;
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(function () {
+        timer = null;
+        fn.apply(self, args);
+      }, ms);
+    };
+  }
+
+  // --- Lightweight Markdown Renderer (with LRU cache) -----------------------
+
+  var _mdCache = new Map();
+  var _mdCacheMaxSize = 500;
+
+  function renderMarkdown(text) {
+    if (!text) return '';
+
+    // Check cache first
+    var cached = _mdCache.get(text);
+    if (cached !== undefined) return cached;
+
+    var html = text;
+
+    // Normalize line endings
+    html = html.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+
+    // Extract code blocks first to protect them from other transformations
+    var codeBlocks = [];
+    html = html.replace(/```(\w*)\n([\s\S]*?)```/g, function (_match, lang, code) {
+      var idx = codeBlocks.length;
+      var langLabel = lang ? '<span class="code-lang">' + escapeHtml(lang) + '</span>' : '';
+      codeBlocks.push(
+        '<div class="code-block-wrapper">' + langLabel +
+        '<pre><code>' + escapeHtml(code.replace(/\n$/, '')) + '</code></pre></div>'
+      );
+      return '\x00CODEBLOCK_' + idx + '\x00';
+    });
+
+    // Extract inline code to protect from other transformations
+    var inlineCodes = [];
+    html = html.replace(/`([^`\n]+)`/g, function (_match, code) {
+      var idx = inlineCodes.length;
+      inlineCodes.push('<code>' + escapeHtml(code) + '</code>');
+      return '\x00INLINE_' + idx + '\x00';
+    });
+
+    // Escape HTML in remaining text
+    html = escapeHtml(html);
+
+    // Horizontal rules (before headers to avoid conflicts)
+    html = html.replace(/^(---|\*\*\*|___)\s*$/gm, '<hr>');
+
+    // Headers
+    html = html.replace(/^######\s+(.+)$/gm, '<h6>$1</h6>');
+    html = html.replace(/^#####\s+(.+)$/gm, '<h5>$1</h5>');
+    html = html.replace(/^####\s+(.+)$/gm, '<h4>$1</h4>');
+    html = html.replace(/^###\s+(.+)$/gm, '<h3>$1</h3>');
+    html = html.replace(/^##\s+(.+)$/gm, '<h2>$1</h2>');
+    html = html.replace(/^#\s+(.+)$/gm, '<h1>$1</h1>');
+
+    // Bold + Italic (must be before bold and italic individually)
+    html = html.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
+    html = html.replace(/___(.+?)___/g, '<strong><em>$1</em></strong>');
+
+    // Bold
+    html = html.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+    html = html.replace(/__(.+?)__/g, '<strong>$1</strong>');
+
+    // Italic
+    html = html.replace(/\*(.+?)\*/g, '<em>$1</em>');
+    html = html.replace(/_(.+?)_/g, '<em>$1</em>');
+
+    // Strikethrough
+    html = html.replace(/~~(.+?)~~/g, '<del>$1</del>');
+
+    // Links [text](url)
+    html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g,
+      '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+
+    // Images ![alt](url)
+    html = html.replace(/!\[([^\]]*)\]\(([^)]+)\)/g,
+      '<img src="$2" alt="$1" class="md-image">');
+
+    // Tables
+    html = html.replace(
+      /^(\|.+\|)\n(\|[\s:|-]+\|)\n((?:\|.+\|\n?)*)/gm,
+      function (_match, headerRow, _separatorRow, bodyRows) {
+        var headers = headerRow.split('|').filter(function (c) { return c.trim(); });
+        var table = '<table><thead><tr>';
+        for (var i = 0; i < headers.length; i++) {
+          table += '<th>' + headers[i].trim() + '</th>';
+        }
+        table += '</tr></thead><tbody>';
+        var rows = bodyRows.trim().split('\n');
+        for (var r = 0; r < rows.length; r++) {
+          var cells = rows[r].split('|').filter(function (c) { return c.trim(); });
+          table += '<tr>';
+          for (var c = 0; c < cells.length; c++) {
+            table += '<td>' + cells[c].trim() + '</td>';
+          }
+          table += '</tr>';
+        }
+        table += '</tbody></table>';
+        return table;
+      }
+    );
+
+    // Blockquotes (multi-line support)
+    html = html.replace(/^&gt;\s?(.*)$/gm, '<blockquote>$1</blockquote>');
+    // Merge adjacent blockquotes
+    html = html.replace(/<\/blockquote>\n<blockquote>/g, '\n');
+
+    // Unordered lists
+    html = html.replace(/(^[\t ]*[-*+]\s+.+(?:\n(?:[\t ]*[-*+]\s+.+))*)/gm, function (block) {
+      var items = block.split('\n').map(function (line) {
+        return '<li>' + line.replace(/^[\t ]*[-*+]\s+/, '') + '</li>';
+      }).join('');
+      return '<ul>' + items + '</ul>';
+    });
+
+    // Ordered lists
+    html = html.replace(/(^[\t ]*\d+\.\s+.+(?:\n(?:[\t ]*\d+\.\s+.+))*)/gm, function (block) {
+      var items = block.split('\n').map(function (line) {
+        return '<li>' + line.replace(/^[\t ]*\d+\.\s+/, '') + '</li>';
+      }).join('');
+      return '<ol>' + items + '</ol>';
+    });
+
+    // Paragraphs: convert double newlines to paragraph breaks
+    html = html.replace(/\n{2,}/g, '</p><p>');
+
+    // Single newlines to <br>
+    html = html.replace(/\n/g, '<br>');
+
+    // Wrap in paragraph
+    html = '<p>' + html + '</p>';
+
+    // Clean up empty paragraphs
+    html = html.replace(/<p>\s*<\/p>/g, '');
+
+    // Clean up paragraphs around block elements
+    var blockTags = ['h1','h2','h3','h4','h5','h6','hr','blockquote','ul','ol','table','div','pre'];
+    for (var t = 0; t < blockTags.length; t++) {
+      var tag = blockTags[t];
+      var openRegex = new RegExp('<p>\\s*(<' + tag + '[^>]*>)', 'g');
+      var closeRegex = new RegExp('(</' + tag + '>)\\s*</p>', 'g');
+      var selfCloseRegex = new RegExp('<p>\\s*(<' + tag + '\\s*/?>)\\s*</p>', 'g');
+      html = html.replace(openRegex, '$1');
+      html = html.replace(closeRegex, '$1');
+      html = html.replace(selfCloseRegex, '$1');
+    }
+
+    // Restore code blocks
+    for (var i = 0; i < codeBlocks.length; i++) {
+      html = html.replace('\x00CODEBLOCK_' + i + '\x00', codeBlocks[i]);
+    }
+
+    // Restore inline code
+    for (var j = 0; j < inlineCodes.length; j++) {
+      html = html.replace('\x00INLINE_' + j + '\x00', inlineCodes[j]);
+    }
+
+    // Cache the result (evict oldest if cache is full)
+    if (_mdCache.size >= _mdCacheMaxSize) {
+      var firstKey = _mdCache.keys().next().value;
+      _mdCache.delete(firstKey);
+    }
+    _mdCache.set(text, html);
+
+    return html;
+  }
+
+  // --- Application State -----------------------------------------------------
+
+  var state = {
+    conversations: [],
+    currentConversation: null,
+    searchQuery: '',
+    searchResults: null,
+    sortOrder: 'newest',
+    sourceFilter: 'all',
+    settingsOpen: false
+  };
+
+  // --- DOM References --------------------------------------------------------
+
+  var dom = {};
+
+  function cacheDom() {
+    dom.app = document.getElementById('app');
+    dom.sidebar = document.getElementById('sidebar');
+    dom.importBtn = document.getElementById('import-btn');
+    dom.emptyImportBtn = document.getElementById('empty-import-btn');
+    dom.searchInput = document.getElementById('search-input');
+    dom.searchStats = document.getElementById('search-stats');
+    dom.sortSelect = document.getElementById('sort-select');
+    dom.sourceFilter = document.getElementById('source-filter');
+    dom.conversationList = document.getElementById('conversation-list');
+    dom.statsBar = document.getElementById('stats-bar');
+    dom.mainContent = document.getElementById('main-content');
+    dom.emptyState = document.getElementById('empty-state');
+    dom.conversationView = document.getElementById('conversation-view');
+    dom.backBtn = document.getElementById('back-btn');
+    dom.convTitle = document.getElementById('conv-title');
+    dom.convInfo = document.getElementById('conv-info');
+    dom.convAiInfo = document.getElementById('conv-ai-info');
+    dom.convSummary = document.getElementById('conv-summary');
+    dom.convCategories = document.getElementById('conv-categories');
+    dom.convDuplicates = document.getElementById('conv-duplicates');
+    dom.messagesContainer = document.getElementById('messages-container');
+    dom.importOverlay = document.getElementById('import-overlay');
+    dom.importStatus = document.getElementById('import-status');
+    dom.progressFill = document.getElementById('progress-fill');
+    dom.dropOverlay = document.getElementById('drop-overlay');
+    dom.settingsModal = document.getElementById('settings-modal');
+    dom.settingsBtn = document.getElementById('settings-btn');
+    dom.settingsClose = document.getElementById('settings-close');
+    dom.toastContainer = document.getElementById('toast-container');
+    dom.sidebarToggle = document.getElementById('sidebar-toggle');
+    dom.navImportBtn = document.getElementById('nav-import-btn');
+    dom.emptyImportDirBtn = document.getElementById('empty-import-dir-btn');
+    dom.aboutBtn = document.getElementById('about-btn');
+    dom.aboutOverlay = document.getElementById('about-overlay');
+    dom.aboutClose = document.getElementById('about-close');
+    dom.winMinimize = document.getElementById('win-minimize');
+    dom.winMaximize = document.getElementById('win-maximize');
+    dom.winClose = document.getElementById('win-close');
+    dom.statusBarText = document.getElementById('status-bar-text');
+  }
+
+  // --- Toast Notifications ---------------------------------------------------
+
+  function showToast(message, type) {
+    type = type || 'info';
+    var container = dom.toastContainer;
+    if (!container) {
+      container = document.createElement('div');
+      container.id = 'toast-container';
+      container.className = 'toast-container';
+      document.body.appendChild(container);
+      dom.toastContainer = container;
+    }
+
+    var toast = document.createElement('div');
+    toast.className = 'toast toast-' + type;
+    toast.textContent = message;
+    container.appendChild(toast);
+
+    // Trigger show animation
+    requestAnimationFrame(function () {
+      toast.classList.add('toast-visible');
+    });
+
+    // Auto-dismiss after 3 seconds
+    setTimeout(function () {
+      toast.classList.remove('toast-visible');
+      toast.classList.add('toast-hiding');
+      setTimeout(function () {
+        if (toast.parentNode) toast.parentNode.removeChild(toast);
+      }, 300);
+    }, 3000);
+  }
+
+  // --- Import Handling -------------------------------------------------------
+
+  function showImportOverlay(message) {
+    dom.importStatus.textContent = message || 'Importing...';
+    dom.progressFill.style.width = '0%';
+    dom.importOverlay.classList.remove('hidden');
+  }
+
+  function updateImportProgress(current, total, filename) {
+    var pct = total > 0 ? Math.round((current / total) * 100) : 0;
+    dom.progressFill.style.width = pct + '%';
+    dom.importStatus.textContent = 'Processing ' + (filename || '') + ' (' + current + '/' + total + ')';
+  }
+
+  function hideImportOverlay() {
+    dom.importOverlay.classList.add('hidden');
+  }
+
+  async function handleFilesImported(importResult) {
+    hideImportOverlay();
+
+    if (!importResult) return;
+
+    var inserted = importResult.inserted || 0;
+    var duplicates = importResult.duplicates || 0;
+    var errors = importResult.errors || 0;
+    var total = importResult.total || (inserted + duplicates + errors);
+
+    // Build status message
+    var parts = [];
+    if (inserted > 0) parts.push(inserted + ' imported');
+    if (duplicates > 0) parts.push(duplicates + ' duplicate' + (duplicates !== 1 ? 's' : '') + ' skipped');
+    if (errors > 0) {
+      parts.push(errors + ' error' + (errors !== 1 ? 's' : ''));
+      // Show error details if available
+      var details = importResult.errorDetails;
+      if (Array.isArray(details) && details.length > 0) {
+        parts.push('(' + details.slice(0, 3).join('; ') + ')');
+      }
+    }
+
+    if (parts.length > 0) {
+      var toastType = errors > 0 ? 'error' : (duplicates > 0 ? 'info' : 'success');
+      showToast(parts.join(', '), toastType);
+    }
+
+    // Refresh everything from DB
+    if (inserted > 0) {
+      dom.emptyState.classList.add('hidden');
+      await refreshList();
+      await updateStatsBar();
+      await updateSourceFilterDropdown();
+    }
+  }
+
+  // --- Source Filter Dropdown ------------------------------------------------
+
+  async function updateSourceFilterDropdown() {
+    if (!window.electronAPI || !window.electronAPI.dbGetSources) return;
+
+    try {
+      var sources = await window.electronAPI.dbGetSources();
+      if (!Array.isArray(sources)) return;
+
+      var currentValue = dom.sourceFilter.value;
+
+      // Clear existing options except "All Sources"
+      while (dom.sourceFilter.options.length > 1) {
+        dom.sourceFilter.remove(1);
+      }
+
+      sources.sort();
+      for (var i = 0; i < sources.length; i++) {
+        var opt = document.createElement('option');
+        opt.value = sources[i];
+        opt.textContent = sources[i];
+        dom.sourceFilter.appendChild(opt);
+      }
+
+      // Restore previous selection if still valid
+      if (sources.indexOf(currentValue) !== -1) {
+        dom.sourceFilter.value = currentValue;
+      }
+    } catch (err) {
+      console.error('Failed to load sources:', err);
+    }
+  }
+
+  // --- Stats Bar -------------------------------------------------------------
+
+  async function updateStatsBar() {
+    if (!window.electronAPI || !window.electronAPI.dbGetStats) {
+      dom.statsBar.textContent = 'No conversations loaded';
+      return;
+    }
+
+    try {
+      var stats = await window.electronAPI.dbGetStats();
+      if (!stats || stats.conversationCount === 0) {
+        dom.statsBar.textContent = 'No conversations loaded';
+        return;
+      }
+
+      var parts = [];
+      parts.push(stats.conversationCount.toLocaleString() + ' conversation' + (stats.conversationCount !== 1 ? 's' : ''));
+      parts.push(stats.messageCount.toLocaleString() + ' message' + (stats.messageCount !== 1 ? 's' : ''));
+
+      var sourceCount = Array.isArray(stats.sources) ? stats.sources.length : 0;
+      if (sourceCount > 1) {
+        parts.push(sourceCount + ' source' + (sourceCount !== 1 ? 's' : ''));
+      }
+
+      dom.statsBar.textContent = parts.join(' \u00b7 ');
+      updateStatusBarConversationCount(stats.conversationCount);
+    } catch (err) {
+      console.error('Failed to load stats:', err);
+      dom.statsBar.textContent = 'Error loading stats';
+    }
+  }
+
+  // --- Refresh List (async DB-backed) ----------------------------------------
+
+  async function refreshList() {
+    if (state.searchQuery) {
+      await handleSearch(state.searchQuery);
+    } else {
+      try {
+        var conversations = await window.electronAPI.dbGetConversations({
+          sort: state.sortOrder,
+          source: state.sourceFilter !== 'all' ? state.sourceFilter : null,
+          limit: 500
+        });
+        state.conversations = conversations || [];
+        renderConversationList(state.conversations);
+      } catch (err) {
+        console.error('Failed to refresh list:', err);
+        state.conversations = [];
+        renderConversationList([]);
+      }
+    }
+  }
+
+  // --- Conversation List Rendering -------------------------------------------
+
+  function renderConversationList(conversations, isSearchEmpty) {
+    dom.conversationList.innerHTML = '';
+
+    if (!conversations || conversations.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'list-empty';
+      empty.textContent = isSearchEmpty ? 'No matching conversations' : 'No conversations';
+      dom.conversationList.appendChild(empty);
+      return;
+    }
+
+    var fragment = document.createDocumentFragment();
+
+    for (var i = 0; i < conversations.length; i++) {
+      var conv = conversations[i];
+
+      var el = document.createElement('div');
+      el.className = 'conversation-item';
+      if (state.currentConversation && state.currentConversation.id === conv.id) {
+        el.classList.add('active');
+      }
+      el.dataset.id = conv.id;
+
+      // Title
+      var titleEl = document.createElement('div');
+      titleEl.className = 'conv-item-title';
+      titleEl.textContent = truncate(conv.title, 60);
+      el.appendChild(titleEl);
+
+      // Meta line: date + message count
+      var metaEl = document.createElement('div');
+      metaEl.className = 'conv-item-meta';
+
+      var dateStr = formatDate(conv.created_at || conv.modified_at);
+      var msgCount = (conv.message_count || 0) + ' msg' + ((conv.message_count || 0) !== 1 ? 's' : '');
+
+      var metaParts = [];
+      if (dateStr) metaParts.push(dateStr);
+      metaParts.push(msgCount);
+      metaEl.textContent = metaParts.join(' \u00b7 ');
+
+      // Model badge
+      if (conv.model) {
+        var badge = document.createElement('span');
+        badge.className = 'model-badge';
+        badge.textContent = conv.model;
+        metaEl.appendChild(badge);
+      }
+
+      // Source badge
+      if (conv.source && conv.source !== 'JSON') {
+        var sourceBadge = document.createElement('span');
+        sourceBadge.className = 'source-badge source-' + conv.source.toLowerCase();
+        sourceBadge.textContent = conv.source;
+        metaEl.appendChild(sourceBadge);
+      }
+
+      // Star badge
+      if (conv.starred) {
+        var starBadge = document.createElement('span');
+        starBadge.className = 'star-badge';
+        starBadge.textContent = '\u2605';
+        metaEl.appendChild(starBadge);
+      }
+
+      // AI analysis badge
+      if (conv.has_analysis) {
+        var aiBadge = document.createElement('span');
+        aiBadge.className = 'ai-badge';
+        aiBadge.textContent = 'AI';
+        metaEl.appendChild(aiBadge);
+      }
+
+      // Duplicate indicator
+      if (conv.is_duplicate) {
+        var dupBadge = document.createElement('span');
+        dupBadge.className = 'dup-badge';
+        dupBadge.textContent = 'DUP';
+        metaEl.appendChild(dupBadge);
+      }
+
+      el.appendChild(metaEl);
+
+      // Click handler (closure for conv id)
+      el.addEventListener('click', (function (convId) {
+        return function () {
+          console.log('[DEBUG] Click fired for convId:', convId);
+          loadConversation(convId);
+        };
+      })(conv.id));
+
+      fragment.appendChild(el);
+    }
+
+    dom.conversationList.appendChild(fragment);
+  }
+
+  // --- Search Results Rendering ----------------------------------------------
+
+  function renderSearchResults(results) {
+    dom.conversationList.innerHTML = '';
+
+    if (!results || results.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'list-empty';
+      empty.textContent = 'No matching conversations';
+      dom.conversationList.appendChild(empty);
+      return;
+    }
+
+    var fragment = document.createDocumentFragment();
+
+    for (var i = 0; i < results.length; i++) {
+      var result = results[i];
+
+      var el = document.createElement('div');
+      el.className = 'conversation-item';
+      if (state.currentConversation && state.currentConversation.id === result.id) {
+        el.classList.add('active');
+      }
+      el.dataset.id = result.id;
+
+      // Title with highlighting
+      var titleEl = document.createElement('div');
+      titleEl.className = 'conv-item-title';
+      titleEl.innerHTML = highlightText(truncate(result.title, 60), state.searchQuery);
+      el.appendChild(titleEl);
+
+      // Meta line
+      var metaEl = document.createElement('div');
+      metaEl.className = 'conv-item-meta';
+
+      var dateStr = formatDate(result.created_at || result.modified_at);
+      var msgCount = (result.message_count || 0) + ' msg' + ((result.message_count || 0) !== 1 ? 's' : '');
+      var metaParts = [];
+      if (dateStr) metaParts.push(dateStr);
+      metaParts.push(msgCount);
+      metaEl.textContent = metaParts.join(' \u00b7 ');
+
+      if (result.model) {
+        var badge = document.createElement('span');
+        badge.className = 'model-badge';
+        badge.textContent = result.model;
+        metaEl.appendChild(badge);
+      }
+
+      if (result.source && result.source !== 'JSON') {
+        var sourceBadge = document.createElement('span');
+        sourceBadge.className = 'source-badge source-' + result.source.toLowerCase();
+        sourceBadge.textContent = result.source;
+        metaEl.appendChild(sourceBadge);
+      }
+
+      el.appendChild(metaEl);
+
+      // Search snippet (pre-highlighted from FTS5)
+      if (result.snippet) {
+        var snippetEl = document.createElement('div');
+        snippetEl.className = 'conv-item-snippet';
+        // FTS5 snippets come with <mark> tags already applied
+        snippetEl.innerHTML = result.snippet;
+        if (result.sender) {
+          var senderTag = document.createElement('span');
+          senderTag.className = 'snippet-sender';
+          senderTag.textContent = result.sender === 'human' ? 'Human' : result.sender === 'assistant' ? 'Assistant' : result.sender;
+          snippetEl.insertBefore(senderTag, snippetEl.firstChild);
+        }
+        el.appendChild(snippetEl);
+      }
+
+      // Click handler
+      el.addEventListener('click', (function (convId) {
+        return function () {
+          loadConversation(convId);
+        };
+      })(result.id));
+
+      fragment.appendChild(el);
+    }
+
+    dom.conversationList.appendChild(fragment);
+  }
+
+  // --- Search (async DB-backed) ----------------------------------------------
+
+  async function handleSearch(query) {
+    state.searchQuery = query;
+
+    if (!query || !query.trim()) {
+      state.searchResults = null;
+      dom.searchStats.textContent = '';
+      await refreshList();
+      return;
+    }
+
+    try {
+      var searchResult = await window.electronAPI.dbSearch(query, {
+        source: state.sourceFilter !== 'all' ? state.sourceFilter : null,
+        limit: 100
+      });
+
+      if (!searchResult || searchResult.total === 0) {
+        state.searchResults = [];
+        dom.searchStats.textContent = 'No results';
+        renderConversationList([], true);
+        return;
+      }
+
+      state.searchResults = searchResult.results;
+      dom.searchStats.textContent = searchResult.total + ' result' + (searchResult.total !== 1 ? 's' : '');
+      renderSearchResults(searchResult.results);
+    } catch (err) {
+      console.error('Search failed:', err);
+      state.searchResults = [];
+      dom.searchStats.textContent = 'Search error';
+      renderConversationList([], true);
+    }
+  }
+
+  var debouncedSearch = debounce(function (q) { handleSearch(q); }, 200);
+
+  // --- Message Metadata Parsing ----------------------------------------------
+
+  function parseMessageMeta(msg) {
+    var meta = {};
+    if (msg.metadata) {
+      try {
+        meta = typeof msg.metadata === 'string' ? JSON.parse(msg.metadata) : msg.metadata;
+      } catch (_) {
+        // Invalid JSON, ignore
+      }
+    }
+    return {
+      id: msg.id,
+      sender: msg.sender,
+      text: msg.text,
+      timestamp: msg.timestamp,
+      model: msg.model || meta.model || null,
+      effort: meta.effort || null,
+      mode: meta.mode || null,
+      thinkingSteps: meta.thinkingSteps || null,
+      thinkingStartTime: meta.thinkingStartTime || null,
+      thinkingEndTime: meta.thinkingEndTime || null
+    };
+  }
+
+  // --- Conversation View (async DB-backed) -----------------------------------
+
+  async function loadConversation(id) {
+    console.log('[DEBUG] loadConversation called with id:', id);
+    try {
+      var conv = await window.electronAPI.dbGetConversation(id);
+      console.log('[DEBUG] dbGetConversation returned:', conv ? 'conv with ' + (conv.messages ? conv.messages.length : 0) + ' messages' : 'NULL');
+      if (!conv) return;
+
+      state.currentConversation = conv;
+
+      // Update sidebar active state
+      var items = dom.conversationList.querySelectorAll('.conversation-item');
+      for (var i = 0; i < items.length; i++) {
+        items[i].classList.toggle('active', items[i].dataset.id === id);
+      }
+
+      // Show conversation view, hide empty state
+      dom.emptyState.classList.add('hidden');
+      dom.conversationView.classList.remove('hidden');
+      console.log('[DEBUG] conversationView hidden?', dom.conversationView.classList.contains('hidden'), 'emptyState hidden?', dom.emptyState.classList.contains('hidden'));
+      console.log('[DEBUG] conversationView offsetHeight:', dom.conversationView.offsetHeight, 'offsetWidth:', dom.conversationView.offsetWidth);
+      console.log('[DEBUG] conv title:', conv.title, 'messages:', conv.messages ? conv.messages.length : 0);
+
+      // Set header info
+      dom.convTitle.textContent = conv.title || 'Untitled';
+
+      var infoParts = [];
+      var dateStr = formatDate(conv.created_at || conv.modified_at);
+      if (dateStr) infoParts.push(dateStr);
+      infoParts.push((conv.message_count || 0) + ' message' + ((conv.message_count || 0) !== 1 ? 's' : ''));
+      if (conv.model) infoParts.push(conv.model);
+      if (conv.source) infoParts.push(conv.source);
+      dom.convInfo.textContent = infoParts.join(' \u00b7 ');
+
+      // Parse message metadata and render messages
+      var messages = [];
+      if (Array.isArray(conv.messages)) {
+        for (var m = 0; m < conv.messages.length; m++) {
+          messages.push(parseMessageMeta(conv.messages[m]));
+        }
+      }
+      renderMessages(messages);
+
+      // Render AI analysis if available
+      renderAIInfo(conv);
+
+      // Scroll to top
+      dom.messagesContainer.scrollTop = 0;
+    } catch (err) {
+      console.error('[DEBUG] loadConversation ERROR:', err);
+      showToast('Failed to load conversation', 'error');
+    }
+  }
+
+  // --- AI Info Rendering -----------------------------------------------------
+
+  function renderAIInfo(conv) {
+    // Clear previous AI info sections
+    if (dom.convSummary) dom.convSummary.innerHTML = '';
+    if (dom.convCategories) dom.convCategories.innerHTML = '';
+    if (dom.convDuplicates) dom.convDuplicates.innerHTML = '';
+
+    var hasContent = false;
+
+    // Show/hide the AI info container
+    if (dom.convAiInfo) {
+      dom.convAiInfo.classList.add('hidden');
+    }
+
+    // Summary
+    if (conv.analysis && conv.analysis.summary && dom.convSummary) {
+      var summary = conv.analysis.summary;
+      var summaryResult = typeof summary.result === 'string' ? summary.result : (summary.result || '');
+      if (summaryResult) {
+        var summaryEl = document.createElement('div');
+        summaryEl.className = 'ai-summary';
+
+        var summaryLabel = document.createElement('div');
+        summaryLabel.className = 'ai-info-label';
+        summaryLabel.textContent = 'AI Summary';
+        summaryEl.appendChild(summaryLabel);
+
+        var summaryText = document.createElement('div');
+        summaryText.className = 'ai-info-text';
+        summaryText.textContent = summaryResult;
+        summaryEl.appendChild(summaryText);
+
+        dom.convSummary.appendChild(summaryEl);
+        hasContent = true;
+      }
+    }
+
+    // Categories
+    if (conv.analysis && conv.analysis.categories && dom.convCategories) {
+      var cats = conv.analysis.categories;
+      var catResult = cats.result;
+      if (catResult) {
+        var catContainer = document.createElement('div');
+        catContainer.className = 'ai-categories';
+
+        var catLabel = document.createElement('div');
+        catLabel.className = 'ai-info-label';
+        catLabel.textContent = 'Categories';
+        catContainer.appendChild(catLabel);
+
+        var catTags = document.createElement('div');
+        catTags.className = 'ai-info-tags';
+
+        var tagList = Array.isArray(catResult) ? catResult : (typeof catResult === 'string' ? catResult.split(',') : []);
+        for (var c = 0; c < tagList.length; c++) {
+          var tagStr = (tagList[c] + '').trim();
+          if (!tagStr) continue;
+          var tagEl = document.createElement('span');
+          tagEl.className = 'category-tag';
+          tagEl.textContent = tagStr;
+          catTags.appendChild(tagEl);
+        }
+
+        if (catTags.childElementCount > 0) {
+          catContainer.appendChild(catTags);
+          dom.convCategories.appendChild(catContainer);
+          hasContent = true;
+        }
+      }
+    }
+
+    // Duplicates
+    if (conv.duplicates && conv.duplicates.length > 0 && dom.convDuplicates) {
+      var dupContainer = document.createElement('div');
+      dupContainer.className = 'ai-duplicates';
+
+      var dupLabel = document.createElement('div');
+      dupLabel.className = 'ai-info-label ai-info-warning';
+      dupLabel.textContent = 'Possible Duplicates (' + conv.duplicates.length + ')';
+      dupContainer.appendChild(dupLabel);
+
+      var dupList = document.createElement('ul');
+      dupList.className = 'duplicate-list';
+
+      for (var d = 0; d < conv.duplicates.length; d++) {
+        var dup = conv.duplicates[d];
+        var li = document.createElement('li');
+        li.className = 'duplicate-item';
+
+        var dupLink = document.createElement('a');
+        dupLink.href = '#';
+        dupLink.textContent = truncate(dup.title || 'Untitled', 50);
+        dupLink.title = dup.match_type + ' (' + (dup.similarity_score * 100).toFixed(0) + '% match)';
+        dupLink.addEventListener('click', (function (dupId) {
+          return function (e) {
+            e.preventDefault();
+            loadConversation(dupId);
+          };
+        })(dup.id));
+        li.appendChild(dupLink);
+
+        var scoreSpan = document.createElement('span');
+        scoreSpan.className = 'dup-score';
+        scoreSpan.textContent = (dup.similarity_score * 100).toFixed(0) + '%';
+        li.appendChild(scoreSpan);
+
+        dupList.appendChild(li);
+      }
+
+      dupContainer.appendChild(dupList);
+      dom.convDuplicates.appendChild(dupContainer);
+      hasContent = true;
+    }
+
+    // Show/hide AI info container
+    if (dom.convAiInfo && hasContent) {
+      dom.convAiInfo.classList.remove('hidden');
+    }
+  }
+
+  // --- Message Rendering (chunked to prevent UI lockup) ---------------------
+
+  var _renderAbortController = null;
+
+  function renderMessages(messages) {
+    // Abort any in-progress chunked render
+    if (_renderAbortController) {
+      _renderAbortController.abort = true;
+    }
+
+    dom.messagesContainer.innerHTML = '';
+
+    if (!messages || messages.length === 0) {
+      dom.messagesContainer.innerHTML = '<div class="no-messages">No messages in this conversation</div>';
+      return;
+    }
+
+    var CHUNK_SIZE = 25;
+
+    // Small conversations: render synchronously (no perceptible delay)
+    if (messages.length <= CHUNK_SIZE) {
+      var fragment = document.createDocumentFragment();
+      for (var i = 0; i < messages.length; i++) {
+        fragment.appendChild(renderMessage(messages[i]));
+      }
+      dom.messagesContainer.appendChild(fragment);
+      return;
+    }
+
+    // Large conversations: render in chunks, yielding to event loop between batches
+    var controller = { abort: false };
+    _renderAbortController = controller;
+    var idx = 0;
+
+    function renderChunk() {
+      if (controller.abort) return;
+
+      var fragment = document.createDocumentFragment();
+      var end = Math.min(idx + CHUNK_SIZE, messages.length);
+
+      for (var i = idx; i < end; i++) {
+        fragment.appendChild(renderMessage(messages[i]));
+      }
+
+      dom.messagesContainer.appendChild(fragment);
+      idx = end;
+
+      if (idx < messages.length) {
+        requestAnimationFrame(renderChunk);
+      } else {
+        // Rendering complete, clear controller
+        if (_renderAbortController === controller) {
+          _renderAbortController = null;
+        }
+      }
+    }
+
+    // Kick off first chunk immediately
+    renderChunk();
+  }
+
+  function renderMessage(message) {
+    var el = document.createElement('div');
+    el.className = 'message message-' + (message.sender || 'unknown');
+
+    // Sender label
+    var senderEl = document.createElement('div');
+    senderEl.className = 'message-sender ' + (message.sender || 'unknown');
+    var senderName = message.sender === 'human' ? 'Human'
+      : message.sender === 'assistant' ? 'Assistant'
+      : message.sender === 'system' ? 'System'
+      : message.sender || 'Unknown';
+    senderEl.textContent = senderName;
+
+    // Timestamp next to sender
+    if (message.timestamp) {
+      var timeEl = document.createElement('span');
+      timeEl.className = 'message-time';
+      timeEl.textContent = formatTime(message.timestamp);
+      senderEl.appendChild(timeEl);
+    }
+
+    el.appendChild(senderEl);
+
+    // Thinking section (collapsible)
+    if (message.thinkingSteps && message.thinkingSteps.length > 0) {
+      var details = document.createElement('details');
+      details.className = 'thinking-block';
+
+      var summary = document.createElement('summary');
+      var thinkingLabel = 'Thinking';
+      var duration = formatDuration(message.thinkingStartTime, message.thinkingEndTime);
+      if (duration) {
+        thinkingLabel += ' (' + duration + ')';
+      }
+      summary.textContent = thinkingLabel;
+      details.appendChild(summary);
+
+      var thinkingContent = document.createElement('div');
+      thinkingContent.className = 'thinking-content';
+
+      for (var s = 0; s < message.thinkingSteps.length; s++) {
+        var step = message.thinkingSteps[s];
+        var stepEl = document.createElement('div');
+        stepEl.className = 'thinking-step';
+
+        if (step.isHeader) {
+          stepEl.className += ' thinking-header';
+          stepEl.innerHTML = '<strong>' + escapeHtml(step.text) + '</strong>';
+        } else if (step.isSummary) {
+          stepEl.className += ' thinking-summary';
+          stepEl.textContent = step.text;
+        } else {
+          stepEl.textContent = step.text;
+        }
+
+        thinkingContent.appendChild(stepEl);
+      }
+
+      details.appendChild(thinkingContent);
+      el.appendChild(details);
+    }
+
+    // Message body
+    var bodyEl = document.createElement('div');
+    bodyEl.className = 'message-body';
+
+    if (message.text) {
+      try {
+        // Cap rendering at 200KB to prevent UI lockup on massive messages
+        var MAX_RENDER_LEN = 200000;
+        var textToRender = message.text;
+        var wasTruncated = false;
+        if (textToRender.length > MAX_RENDER_LEN) {
+          textToRender = textToRender.slice(0, MAX_RENDER_LEN);
+          wasTruncated = true;
+        }
+        bodyEl.innerHTML = renderMarkdown(textToRender);
+        if (wasTruncated) {
+          var truncNote = document.createElement('div');
+          truncNote.className = 'message-metadata';
+          truncNote.textContent = '[Message truncated — ' + (message.text.length / 1024).toFixed(0) + 'KB total, showing first ' + (MAX_RENDER_LEN / 1024).toFixed(0) + 'KB]';
+          bodyEl.appendChild(truncNote);
+        }
+      } catch (_) {
+        bodyEl.textContent = message.text.length > 200000 ? message.text.slice(0, 200000) + '\n[Truncated]' : message.text;
+      }
+
+      // Strip any script tags that might have gotten through
+      var scripts = bodyEl.querySelectorAll('script');
+      for (var sc = 0; sc < scripts.length; sc++) {
+        scripts[sc].remove();
+      }
+
+      // Make links open externally
+      var links = bodyEl.querySelectorAll('a');
+      for (var ln = 0; ln < links.length; ln++) {
+        links[ln].setAttribute('target', '_blank');
+        links[ln].setAttribute('rel', 'noopener noreferrer');
+      }
+    }
+
+    el.appendChild(bodyEl);
+
+    // Metadata line
+    if (message.model || message.effort || message.mode) {
+      var metaEl = document.createElement('div');
+      metaEl.className = 'message-metadata';
+
+      var parts = [];
+      if (message.model) parts.push(message.model);
+      if (message.effort) parts.push('effort: ' + message.effort);
+      if (message.mode) parts.push(message.mode);
+
+      metaEl.textContent = parts.join(' \u00b7 ');
+      el.appendChild(metaEl);
+    }
+
+    return el;
+  }
+
+  // --- Navigation ------------------------------------------------------------
+
+  function showListView() {
+    state.currentConversation = null;
+    dom.conversationView.classList.add('hidden');
+
+    if (state.conversations.length > 0) {
+      dom.emptyState.classList.add('hidden');
+    } else {
+      dom.emptyState.classList.remove('hidden');
+    }
+
+    // Deselect active item
+    var items = dom.conversationList.querySelectorAll('.conversation-item.active');
+    for (var i = 0; i < items.length; i++) {
+      items[i].classList.remove('active');
+    }
+  }
+
+  // --- Settings Modal --------------------------------------------------------
+
+  function populateModelDropdown(providers, selectedProvider, selectedModel) {
+    var modelSelect = document.getElementById('ai-model-select');
+    if (!modelSelect || !providers || !providers[selectedProvider]) return;
+
+    modelSelect.innerHTML = '';
+    var models = providers[selectedProvider].models;
+    for (var i = 0; i < models.length; i++) {
+      var opt = document.createElement('option');
+      opt.value = models[i].id;
+      opt.textContent = models[i].label;
+      if (models[i].id === selectedModel) opt.selected = true;
+      modelSelect.appendChild(opt);
+    }
+  }
+
+  async function renderSettingsModal() {
+    if (!dom.settingsModal) return;
+
+    dom.settingsModal.classList.remove('hidden');
+    state.settingsOpen = true;
+
+    // Load AI config (provider, model, registry)
+    if (window.electronAPI && window.electronAPI.aiGetConfig) {
+      try {
+        var config = await window.electronAPI.aiGetConfig();
+        if (!config) return;
+
+        var providerSelect = document.getElementById('ai-provider-select');
+        var authSourceEl = document.getElementById('provider-auth-source');
+
+        if (providerSelect) {
+          providerSelect.value = config.provider;
+        }
+
+        populateModelDropdown(config.providers, config.provider, config.model);
+
+        // Show auth source
+        if (window.electronAPI.aiGetStatus) {
+          var status = await window.electronAPI.aiGetStatus();
+          var currentStatus = status[config.provider];
+          if (authSourceEl && currentStatus) {
+            if (currentStatus.configured) {
+              authSourceEl.textContent = currentStatus.authSource || 'Configured';
+              authSourceEl.className = 'provider-status status-ok';
+            } else {
+              authSourceEl.textContent = 'Not configured';
+              authSourceEl.className = 'provider-status status-error';
+            }
+          }
+        }
+      } catch (err) {
+        console.error('Failed to load AI config:', err);
+      }
+    }
+  }
+
+  function hideSettingsModal() {
+    if (dom.settingsModal) {
+      dom.settingsModal.classList.add('hidden');
+    }
+    state.settingsOpen = false;
+  }
+
+  // --- Drag & Drop -----------------------------------------------------------
+
+  var dragCounter = 0;
+
+  function setupDragAndDrop() {
+    dom.app.addEventListener('dragenter', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      dragCounter++;
+      dom.dropOverlay.classList.remove('hidden');
+    });
+
+    dom.app.addEventListener('dragover', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+
+    dom.app.addEventListener('dragleave', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      dragCounter--;
+      if (dragCounter <= 0) {
+        dragCounter = 0;
+        dom.dropOverlay.classList.add('hidden');
+      }
+    });
+
+    dom.app.addEventListener('drop', async function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      dragCounter = 0;
+      dom.dropOverlay.classList.add('hidden');
+
+      var files = e.dataTransfer && e.dataTransfer.files;
+      if (!files || files.length === 0) return;
+
+      // Collect file paths from the drop event
+      var paths = [];
+      for (var i = 0; i < files.length; i++) {
+        var p = null;
+        // Electron 35+: use webUtils.getPathForFile via preload
+        if (window.electronAPI && window.electronAPI.getPathForFile) {
+          try { p = window.electronAPI.getPathForFile(files[i]); } catch (_) {}
+        }
+        // Fallback for older Electron
+        if (!p && files[i].path) {
+          p = files[i].path;
+        }
+        if (p) paths.push(p);
+      }
+
+      if (paths.length === 0) return;
+
+      showImportOverlay('Importing dropped files...');
+
+      // Preferred: send paths to main process for full import pipeline
+      if (window.electronAPI && window.electronAPI.importDroppedPaths) {
+        try {
+          await window.electronAPI.importDroppedPaths(paths);
+          // The files-imported event will fire when done, which calls handleFilesImported
+        } catch (err) {
+          console.error('Dropped file import failed:', err);
+          hideImportOverlay();
+          showToast('Import failed: ' + (err.message || 'Unknown error'), 'error');
+        }
+      } else {
+        // Fallback: read each file individually through getFileContent
+        // and then let the main process know (limited - no DB insert)
+        await processDroppedFilesLegacy(paths);
+      }
+    });
+  }
+
+  async function processDroppedFilesLegacy(paths) {
+    var inserted = 0;
+    var errors = 0;
+
+    for (var i = 0; i < paths.length; i++) {
+      var filePath = paths[i];
+      updateImportProgress(i + 1, paths.length, filePath.split(/[/\\]/).pop());
+
+      try {
+        await window.electronAPI.getFileContent(filePath);
+        inserted++;
+      } catch (err) {
+        console.error('Failed to read dropped file:', filePath, err);
+        errors++;
+      }
+    }
+
+    hideImportOverlay();
+
+    // Attempt to refresh from DB in case getFileContent triggered inserts
+    try {
+      await refreshList();
+      await updateStatsBar();
+      await updateSourceFilterDropdown();
+    } catch (_) {
+      // Best effort
+    }
+
+    if (inserted > 0 || errors > 0) {
+      var msg = inserted + ' file' + (inserted !== 1 ? 's' : '') + ' processed';
+      if (errors > 0) msg += ', ' + errors + ' error' + (errors !== 1 ? 's' : '');
+      showToast(msg, errors > 0 ? 'error' : 'success');
+    }
+  }
+
+  // --- About Modal -----------------------------------------------------------
+
+  function openAboutModal() {
+    if (dom.aboutOverlay) {
+      dom.aboutOverlay.classList.remove('hidden');
+    }
+  }
+
+  function closeAboutModal() {
+    if (dom.aboutOverlay) {
+      dom.aboutOverlay.classList.add('hidden');
+    }
+  }
+
+  // --- Status Bar Update -----------------------------------------------------
+
+  function updateStatusBarConversationCount(count) {
+    if (!dom.statusBarText) return;
+    if (typeof count === 'number' && count > 0) {
+      dom.statusBarText.textContent = 'Status: Ready | ' + count.toLocaleString() + ' conversation' + (count !== 1 ? 's' : '');
+    } else {
+      dom.statusBarText.textContent = 'Status: Ready';
+    }
+  }
+
+  // --- Event Listener Setup --------------------------------------------------
+
+  function setupEventListeners() {
+    // Import buttons
+    if (dom.importBtn) {
+      dom.importBtn.addEventListener('click', function () {
+        if (window.electronAPI) {
+          window.electronAPI.importFiles();
+        }
+      });
+    }
+
+    if (dom.emptyImportBtn) {
+      dom.emptyImportBtn.addEventListener('click', function () {
+        if (window.electronAPI) {
+          window.electronAPI.importFiles();
+        }
+      });
+    }
+
+    // Directory import suggestion button
+    if (dom.emptyImportDirBtn) {
+      dom.emptyImportDirBtn.addEventListener('click', function () {
+        if (window.electronAPI) {
+          window.electronAPI.importDirectory();
+        }
+      });
+    }
+
+    // Nav import button (sidebar) - toggles import panel
+    if (dom.navImportBtn) {
+      dom.navImportBtn.addEventListener('click', function () {
+        var panel = document.getElementById('import-panel');
+        if (panel) {
+          panel.classList.toggle('hidden');
+          dom.navImportBtn.classList.toggle('active', !panel.classList.contains('hidden'));
+        }
+      });
+    }
+
+    // Import panel buttons
+    var importFilesBtn = document.getElementById('import-files-btn');
+    var importDirBtn = document.getElementById('import-dir-btn');
+    if (importFilesBtn) {
+      importFilesBtn.addEventListener('click', function () {
+        if (window.electronAPI) window.electronAPI.importFiles();
+        var panel = document.getElementById('import-panel');
+        if (panel) panel.classList.add('hidden');
+      });
+    }
+    if (importDirBtn) {
+      importDirBtn.addEventListener('click', function () {
+        if (window.electronAPI) window.electronAPI.importDirectory();
+        var panel = document.getElementById('import-panel');
+        if (panel) panel.classList.add('hidden');
+      });
+    }
+
+    // Sidebar toggle
+    if (dom.sidebarToggle) {
+      dom.sidebarToggle.addEventListener('click', function () {
+        if (dom.sidebar) {
+          dom.sidebar.classList.toggle('cl-sidebar-collapsed');
+        }
+      });
+    }
+
+    // About button
+    if (dom.aboutBtn) {
+      dom.aboutBtn.addEventListener('click', function () {
+        openAboutModal();
+      });
+    }
+
+    // About close
+    if (dom.aboutClose) {
+      dom.aboutClose.addEventListener('click', function () {
+        closeAboutModal();
+      });
+    }
+
+    // About overlay click-outside to close
+    if (dom.aboutOverlay) {
+      dom.aboutOverlay.addEventListener('click', function (e) {
+        if (e.target === dom.aboutOverlay) {
+          closeAboutModal();
+        }
+      });
+    }
+
+    // Window controls
+    if (dom.winMinimize && window.electronAPI && window.electronAPI.windowMinimize) {
+      dom.winMinimize.addEventListener('click', function () {
+        window.electronAPI.windowMinimize();
+      });
+    }
+    if (dom.winMaximize && window.electronAPI && window.electronAPI.windowMaximize) {
+      dom.winMaximize.addEventListener('click', function () {
+        window.electronAPI.windowMaximize();
+      });
+    }
+    if (dom.winClose && window.electronAPI && window.electronAPI.windowClose) {
+      dom.winClose.addEventListener('click', function () {
+        window.electronAPI.windowClose();
+      });
+    }
+
+    // Search
+    if (dom.searchInput) {
+      dom.searchInput.addEventListener('input', function () {
+        debouncedSearch(dom.searchInput.value);
+      });
+    }
+
+    // Sort
+    if (dom.sortSelect) {
+      dom.sortSelect.addEventListener('change', function () {
+        state.sortOrder = dom.sortSelect.value;
+        refreshList();
+      });
+    }
+
+    // Source filter
+    if (dom.sourceFilter) {
+      dom.sourceFilter.addEventListener('change', function () {
+        state.sourceFilter = dom.sourceFilter.value;
+        refreshList();
+      });
+    }
+
+    // Back button
+    if (dom.backBtn) {
+      dom.backBtn.addEventListener('click', function () {
+        showListView();
+      });
+    }
+
+    // Settings button
+    if (dom.settingsBtn) {
+      dom.settingsBtn.addEventListener('click', function () {
+        if (state.settingsOpen) {
+          hideSettingsModal();
+        } else {
+          renderSettingsModal();
+        }
+      });
+    }
+
+    // Settings close
+    if (dom.settingsClose) {
+      dom.settingsClose.addEventListener('click', function () {
+        hideSettingsModal();
+      });
+    }
+
+    // Settings modal event delegation
+    if (dom.settingsModal) {
+      dom.settingsModal.addEventListener('change', function (e) {
+        var target = e.target;
+
+        // Provider dropdown changed
+        if (target.id === 'ai-provider-select' && window.electronAPI) {
+          var provider = target.value;
+          // Update model dropdown for this provider
+          window.electronAPI.aiGetConfig().then(function (config) {
+            if (config && config.providers) {
+              var defaultModel = config.providers[provider] ? config.providers[provider].defaultModel : '';
+              populateModelDropdown(config.providers, provider, defaultModel);
+              window.electronAPI.aiSetProvider(provider, defaultModel);
+              // Update auth source display
+              window.electronAPI.aiGetStatus().then(function (status) {
+                var authEl = document.getElementById('provider-auth-source');
+                var s = status[provider];
+                if (authEl && s) {
+                  authEl.textContent = s.configured ? (s.authSource || 'Configured') : 'Not configured';
+                  authEl.className = 'provider-status ' + (s.configured ? 'status-ok' : 'status-error');
+                }
+              });
+            }
+          });
+          // Clear test status
+          var testEl = document.getElementById('provider-test-status');
+          if (testEl) { testEl.textContent = ''; testEl.className = 'provider-status'; }
+        }
+
+        // Model dropdown changed
+        if (target.id === 'ai-model-select' && window.electronAPI) {
+          var provSelect = document.getElementById('ai-provider-select');
+          var prov = provSelect ? provSelect.value : 'anthropic';
+          window.electronAPI.aiSetProvider(prov, target.value);
+        }
+
+        // Auto-analyze toggle
+        if (target.id === 'ai-auto-analyze' && window.electronAPI && window.electronAPI.aiSetEnabled) {
+          window.electronAPI.aiSetEnabled(target.checked);
+        }
+      });
+
+      dom.settingsModal.addEventListener('click', function (e) {
+        var target = e.target;
+
+        // Test connection
+        if (target.id === 'test-provider') {
+          var provSelect = document.getElementById('ai-provider-select');
+          var modelSelect = document.getElementById('ai-model-select');
+          var statusEl = document.getElementById('provider-test-status');
+          var prov = provSelect ? provSelect.value : 'anthropic';
+          var mdl = modelSelect ? modelSelect.value : '';
+
+          if (statusEl) {
+            statusEl.textContent = 'Testing...';
+            statusEl.className = 'provider-status status-testing';
+          }
+          target.disabled = true;
+
+          window.electronAPI.aiTestConnection(prov, mdl).then(function (result) {
+            target.disabled = false;
+            if (statusEl) {
+              if (result.ok) {
+                statusEl.textContent = 'Connected (' + result.latencyMs + 'ms)';
+                statusEl.className = 'provider-status status-ok';
+              } else {
+                statusEl.textContent = 'Failed: ' + (result.error || 'Unknown');
+                statusEl.className = 'provider-status status-error';
+              }
+            }
+          }).catch(function () {
+            target.disabled = false;
+            if (statusEl) {
+              statusEl.textContent = 'Error';
+              statusEl.className = 'provider-status status-error';
+            }
+          });
+        }
+
+        // Re-analyze all
+        if (target.id === 'reanalyze-all' && window.electronAPI && window.electronAPI.aiAnalyzeAll) {
+          target.disabled = true;
+          target.textContent = 'Analyzing...';
+          window.electronAPI.aiAnalyzeAll().then(function () {
+            target.disabled = false;
+            target.textContent = 'Re-analyze All';
+            showToast('Analysis complete', 'success');
+          }).catch(function (err) {
+            target.disabled = false;
+            target.textContent = 'Re-analyze All';
+            showToast('Analysis failed: ' + (err.message || 'Unknown error'), 'error');
+          });
+        }
+      });
+    }
+
+    // Keyboard shortcuts
+    document.addEventListener('keydown', function (e) {
+      // Escape: close settings or go back to list
+      if (e.key === 'Escape') {
+        if (dom.aboutOverlay && !dom.aboutOverlay.classList.contains('hidden')) {
+          closeAboutModal();
+        } else if (state.settingsOpen) {
+          hideSettingsModal();
+        } else if (state.currentConversation) {
+          showListView();
+        }
+      }
+
+      // Ctrl+F / Cmd+F: focus search
+      if ((e.ctrlKey || e.metaKey) && e.key === 'f') {
+        e.preventDefault();
+        if (dom.searchInput) {
+          dom.searchInput.focus();
+          dom.searchInput.select();
+        }
+      }
+
+      // Ctrl+I / Cmd+I: import
+      if ((e.ctrlKey || e.metaKey) && e.key === 'i') {
+        e.preventDefault();
+        if (window.electronAPI) {
+          window.electronAPI.importFiles();
+        }
+      }
+
+      // Ctrl+, / Cmd+,: settings
+      if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+        e.preventDefault();
+        if (state.settingsOpen) {
+          hideSettingsModal();
+        } else {
+          renderSettingsModal();
+        }
+      }
+    });
+
+    // IPC: files imported from main process (via menu, dialog, or dropped paths)
+    if (window.electronAPI && window.electronAPI.onFilesImported) {
+      window.electronAPI.onFilesImported(function (result) {
+        handleFilesImported(result);
+      });
+    }
+
+    // IPC: import progress
+    if (window.electronAPI && window.electronAPI.onImportProgress) {
+      window.electronAPI.onImportProgress(function (progress) {
+        if (progress) {
+          showImportOverlay();
+          updateImportProgress(
+            progress.current || 0,
+            progress.total || 0,
+            progress.fileName || ''
+          );
+        }
+      });
+    }
+
+    // IPC: AI analysis updates
+    if (window.electronAPI && window.electronAPI.onAIAnalysisUpdate) {
+      window.electronAPI.onAIAnalysisUpdate(function (data) {
+        if (!data) return;
+
+        // Update AI status indicator in settings if open
+        var queueEl = document.getElementById('ai-queue-status');
+        if (queueEl) {
+          queueEl.textContent = 'Completed: ' + (data.type || 'analysis');
+        }
+
+        // If we're currently viewing this conversation, refresh the analysis display
+        if (state.currentConversation && state.currentConversation.id === data.convId) {
+          // Merge the new analysis into the current conversation data
+          if (!state.currentConversation.analysis) {
+            state.currentConversation.analysis = {};
+          }
+          if (data.type && data.result) {
+            state.currentConversation.analysis[data.type] = { result: data.result };
+          }
+          renderAIInfo(state.currentConversation);
+        }
+
+        // Update the list item badge for this conversation
+        var listItem = dom.conversationList.querySelector('[data-id="' + data.convId + '"]');
+        if (listItem && !listItem.querySelector('.ai-badge')) {
+          var metaRow = listItem.querySelector('.conv-item-meta');
+          if (metaRow) {
+            var aiBadge = document.createElement('span');
+            aiBadge.className = 'ai-badge';
+            aiBadge.textContent = 'AI';
+            metaRow.appendChild(aiBadge);
+          }
+        }
+      });
+    }
+
+    // IPC: show-settings from main process menu
+    if (window.electronAPI && window.electronAPI.onShowSettings) {
+      window.electronAPI.onShowSettings(function () {
+        renderSettingsModal();
+      });
+    }
+
+    // Drag and drop
+    setupDragAndDrop();
+  }
+
+  // --- Test Connection Helper ------------------------------------------------
+
+  // --- Source Import Buttons --------------------------------------------------
+
+  function makeSourceClickHandler(sourceKey, sourceName) {
+    return function () {
+      if (!window.electronAPI || !window.electronAPI.importSource) return;
+      var panel = document.getElementById('import-panel');
+      if (panel) panel.classList.add('hidden');
+      showImportOverlay('Importing ' + sourceName + ' sessions...');
+      window.electronAPI.importSource(sourceKey).then(function (result) {
+        hideImportOverlay();
+        if (result) handleFilesImported(result);
+      }).catch(function (err) {
+        hideImportOverlay();
+        showToast('Import failed: ' + (err.message || 'Unknown'), 'error');
+      });
+    };
+  }
+
+  async function populateSourceButtons() {
+    if (!window.electronAPI || !window.electronAPI.getImportSources) return;
+
+    try {
+      var sources = await window.electronAPI.getImportSources();
+      if (!sources) return;
+
+      var sourceKeys = Object.keys(sources);
+
+      // Populate sidebar import panel
+      var sidebarList = document.getElementById('import-source-list');
+      if (sidebarList) {
+        sidebarList.innerHTML = '';
+        var label = document.createElement('div');
+        label.className = 'mm-import-source-label';
+        label.textContent = 'AI Tools';
+        sidebarList.appendChild(label);
+
+        for (var i = 0; i < sourceKeys.length; i++) {
+          var key = sourceKeys[i];
+          var src = sources[key];
+
+          var btn = document.createElement('button');
+          btn.className = 'mm-import-option ' + (src.available ? 'source-available' : 'source-unavailable');
+          btn.textContent = src.name + (src.available ? '' : ' (not found)');
+          btn.title = src.description;
+
+          if (src.available) {
+            btn.addEventListener('click', makeSourceClickHandler(key, src.name));
+          }
+
+          sidebarList.appendChild(btn);
+        }
+      }
+
+      // Also populate welcome screen buttons if visible
+      var welcomeContainer = document.getElementById('source-buttons');
+      if (welcomeContainer) {
+        welcomeContainer.innerHTML = '';
+        for (var j = 0; j < sourceKeys.length; j++) {
+          var k = sourceKeys[j];
+          var s = sources[k];
+
+          var wBtn = document.createElement('button');
+          wBtn.className = 'mighty-fp-suggestion-btn ' + (s.available ? 'source-btn-available' : 'source-btn-unavailable');
+          wBtn.textContent = s.name + (s.available ? '' : ' (not found)');
+          wBtn.title = s.description;
+
+          if (s.available) {
+            wBtn.addEventListener('click', makeSourceClickHandler(k, s.name));
+          }
+
+          welcomeContainer.appendChild(wBtn);
+        }
+      }
+    } catch (err) {
+      console.error('Failed to load import sources:', err);
+    }
+  }
+
+  // --- Initialization --------------------------------------------------------
+
+  async function init() {
+    cacheDom();
+    setupEventListeners();
+
+    // Verify electronAPI is available
+    if (!window.electronAPI) {
+      console.warn('electronAPI not available - running outside Electron or preload failed');
+      if (dom.emptyState) dom.emptyState.classList.remove('hidden');
+      if (dom.conversationView) dom.conversationView.classList.add('hidden');
+      return;
+    }
+
+    // Populate source import buttons
+    populateSourceButtons();
+
+    // Load initial data from database
+    try {
+      var stats = await window.electronAPI.dbGetStats();
+      if (stats && stats.conversationCount > 0) {
+        dom.emptyState.classList.add('hidden');
+        await refreshList();
+        await updateStatsBar();
+        await updateSourceFilterDropdown();
+      } else {
+        dom.emptyState.classList.remove('hidden');
+      }
+    } catch (err) {
+      console.error('Failed to load initial data:', err);
+      dom.emptyState.classList.remove('hidden');
+    }
+
+    if (dom.conversationView) {
+      dom.conversationView.classList.add('hidden');
+    }
+  }
+
+  // --- Boot ------------------------------------------------------------------
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+
+})();
