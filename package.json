@@ -1,6 +1,6 @@
 {
   "name": "convo-lens",
-  "version": "6.0.0",
+  "version": "6.1.3",
   "description": "AI Conversation Search, Analysis & Archive Viewer",
   "main": "main.js",
   "scripts": {
@@ -10,14 +10,14 @@
     "build": "electron-builder",
     "build:linux": "electron-builder --linux",
     "build:mac": "electron-builder --mac",
-    "build:win": "electron-builder --win"
+    "build:win": "electron-builder --win",
+    "test": "ELECTRON_RUN_AS_NODE=1 electron --test test/*.test.js && npm --prefix ingest test"
   },
-  "author": "Master Control",
+  "author": {
+    "name": "Jason Paul Michaels",
+    "email": "jason@jasonpaulmichaels.co"
+  },
   "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/mastercontrol/convo-lens"
-  },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.80.0",
     "better-sqlite3": "^11.0.0",
@@ -35,7 +35,7 @@
     "electron-builder": "^24.0.0"
   },
   "build": {
-    "appId": "com.mastercontrol.convolens",
+    "appId": "co.jasonpaulmichaels.convolens",
     "productName": "ConvoLens",
     "directories": {
       "output": "dist"
@@ -45,6 +45,7 @@
       "preload.js",
       "renderer/**",
       "lib/**",
+      "!lib/**/*.backup.*",
       "resources/**",
       "node_modules/**",
       "!node_modules/.cache/**"
@@ -55,10 +56,17 @@
     ],
     "linux": {
       "target": [
-        "AppImage",
-        "deb"
+        "pacman"
       ],
-      "category": "Utility"
+      "category": "Utility",
+      "icon": "resources/icons",
+      "executableName": "convolens",
+      "synopsis": "Search and analyze your AI conversation archive",
+      "maintainer": "Jason Paul Michaels <jason@jasonpaulmichaels.co>",
+      "desktop": {
+        "Name": "ConvoLens",
+        "StartupWMClass": "ConvoLens"
+      }
     },
     "mac": {
       "target": [
@@ -80,6 +88,8 @@
           ]
         }
       ]
-    }
-  }
+    },
+    "publish": null
+  },
+  "homepage": "https://jasonpaulmichaels.co"
 }
