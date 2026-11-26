@@ -2423,13 +2423,7 @@
           var cid = t.getAttribute('data-cid');
           if (cid && window.electronAPI.dbGetConversation) {
             modal.classList.add('hidden');
-            // Navigate to conversation — reuse existing selectConversation if present
-            if (typeof selectConversation === 'function') {
-              selectConversation(cid);
-            } else {
-              // Fallback: dispatch a custom event the rest of the app can handle
-              document.dispatchEvent(new CustomEvent('convo-lens:open-conversation', { detail: { id: cid } }));
-            }
+            loadConversation(cid);
           }
           return;
         }
