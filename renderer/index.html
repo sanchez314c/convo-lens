@@ -68,6 +68,12 @@
 
         <!-- Top Nav -->
         <div class="sidebar-nav">
+          <div class="sidebar-nav-item" data-view="home" id="nav-home-btn" title="Home — back to the landing dashboard">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z" fill="currentColor"/>
+            </svg>
+            <span>Home</span>
+          </div>
           <div class="sidebar-nav-item active" data-view="browse">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
               <path d="M15.5 14H14.71L14.43 13.73C15.41 12.59 16 11.11 16 9.5C16 5.91 13.09 3 9.5 3S3 5.91 3 9.5S5.91 16 9.5 16C11.11 16 12.59 15.41 13.73 14.43L14 14.71V15.5L19 20.49L20.49 19L15.5 14ZM9.5 14C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5S14 7.01 14 9.5S11.99 14 9.5 14Z" fill="currentColor"/>
@@ -79,6 +85,18 @@
               <path d="M9 16h6v-6h4l-7-7-7 7h4v6zm-4 2h14v2H5v-2z" fill="currentColor"/>
             </svg>
             <span>Import</span>
+          </div>
+          <div class="sidebar-nav-item" data-view="chat" id="nav-chat-btn">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M20 2H4C2.9 2 2 2.9 2 4V22L6 18H20C21.1 18 22 17.1 22 16V4C22 2.9 21.1 2 20 2ZM20 16H5.17L4 17.17V4H20V16Z" fill="currentColor"/>
+            </svg>
+            <span>Chat</span>
+          </div>
+          <div class="sidebar-nav-item" data-view="insights" id="nav-insights-btn">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M9 21c0 .55.45 1 1 1h4c.55 0 1-.45 1-1v-1H9v1zm3-19C8.14 2 5 5.14 5 9c0 2.38 1.19 4.47 3 5.74V17c0 .55.45 1 1 1h6c.55 0 1-.45 1-1v-2.26c1.81-1.27 3-3.36 3-5.74 0-3.86-3.14-7-7-7z" fill="currentColor"/>
+            </svg>
+            <span>Insights</span>
           </div>
           <div class="sidebar-nav-item" data-view="analytics" id="nav-analytics-btn">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -127,6 +145,15 @@
             <option value="all">All Sources</option>
           </select>
         </div>
+        <div class="sidebar-section" style="padding:4px 10px; display:flex; gap:10px; font-size:11px; color:var(--nn-text-secondary); border-bottom:1px solid var(--nn-border)">
+          <label style="display:flex; align-items:center; gap:4px; cursor:pointer" title="Hide conversations flagged as low-signal (empty, tool-call spam, init boilerplate, etc.)">
+            <input type="checkbox" id="filter-hide-junk" checked style="margin:0" /> hide junk
+          </label>
+          <label style="display:flex; align-items:center; gap:4px; cursor:pointer" title="Hide benchmark/eval repeats (titles appearing ≥5× from boltai)">
+            <input type="checkbox" id="filter-hide-eval" checked style="margin:0" /> hide evals
+          </label>
+          <span id="filter-count" style="margin-left:auto; color:var(--nn-text-dim)"></span>
+        </div>
 
         <!-- Conversation List -->
         <div class="sidebar-section sidebar-history-section">
@@ -139,6 +166,14 @@
         <div class="sidebar-footer">
           <div class="sidebar-footer-content">
             <div id="stats-bar" class="sidebar-stats-bar">No conversations loaded</div>
+            <div class="sidebar-footer-actions">
+              <button id="refresh-analysis-btn" class="sidebar-action-btn" title="Refresh Analysis">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M17.65 6.35A7.958 7.958 0 0012 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0112 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z" fill="currentColor"/></svg>
+              </button>
+              <button id="embed-all-btn" class="sidebar-action-btn" title="Generate Embeddings">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z" fill="currentColor"/></svg>
+              </button>
+            </div>
             <div id="ai-status" class="sidebar-ai-status hidden">
               <span class="sidebar-ai-pulse"></span>
               <span id="ai-status-text">Analyzing...</span>
@@ -213,27 +248,43 @@
           </div>
         </div>
 
-        <!-- Historian View (shown when conversations exist and none is selected) -->
-        <div id="historian-view" class="historian-view hidden">
-
-          <!-- Chat Section -->
-          <div class="historian-chat-section">
-            <div class="historian-chat-input-wrap">
-              <div class="historian-chat-input-bar">
-                <svg class="historian-chat-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                  <path d="M20 2H4C2.9 2 2 2.9 2 4V22L6 18H20C21.1 18 22 17.1 22 16V4C22 2.9 21.1 2 20 2ZM20 16H5.17L4 17.17V4H20V16Z" fill="currentColor" opacity="0.7"/>
-                  <path d="M7 9H9V11H7V9ZM11 9H13V11H11V9ZM15 9H17V11H15V9Z" fill="currentColor" opacity="0.7"/>
-                </svg>
-                <input type="text" id="historian-input" class="historian-input" placeholder="Ask the Historian about your conversations..." autocomplete="off" />
-                <button id="historian-clear-btn" class="historian-clear-btn" title="Clear conversation">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <path d="M19 6.41L17.59 5L12 10.59L6.41 5L5 6.41L10.59 12L5 17.59L6.41 19L12 13.41L17.59 19L19 17.59L13.41 12L19 6.41Z" fill="currentColor"/>
+        <!-- Chat View (own page/tab) -->
+        <div id="chat-view" class="chat-view hidden">
+          <div class="chat-main">
+            <div id="historian-messages" class="historian-chat-messages"></div>
+            <div class="chat-input-wrap">
+              <div class="chat-input-bar">
+                <input type="text" id="historian-input" class="historian-input" placeholder="Ask anything..." autocomplete="off" />
+                <button id="historian-clear-btn" class="historian-clear-btn" title="Send">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                    <path d="M2 21L23 12L2 3L2 10L17 12L2 14L2 21Z" fill="currentColor"/>
                   </svg>
                 </button>
               </div>
             </div>
-            <div id="historian-messages" class="historian-chat-messages"></div>
           </div>
+
+          <!-- Right sidebar: chat history -->
+          <aside id="chat-sessions-sidebar" class="chat-sessions-sidebar">
+            <div class="chat-sessions-header">
+              <span class="chat-sessions-title">Chats</span>
+              <button id="chat-new-btn" class="chat-sessions-action" title="New chat">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
+              </button>
+              <button id="chat-sessions-collapse" class="chat-sessions-action" title="Collapse">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M8.59 16.59L13.17 12L8.59 7.41L10 6l6 6-6 6-1.41-1.41z"/></svg>
+              </button>
+            </div>
+            <div id="chat-sessions-list" class="chat-sessions-list"></div>
+          </aside>
+
+          <button id="chat-sessions-expand" class="chat-sessions-expand hidden" title="Show chats">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M15.41 16.59L10.83 12l4.58-4.59L14 6l-6 6 6 6 1.41-1.41z"/></svg>
+          </button>
+        </div>
+
+        <!-- Insights View (own page/tab — DEFAULT) -->
+        <div id="insights-view" class="insights-view hidden">
 
           <!-- Dashboard Section -->
           <div class="historian-dashboard">
@@ -262,6 +313,53 @@
                 <button id="historian-scan-btn" class="historian-action-btn">Run Full Scan</button>
               </div>
               <div id="historian-insight-counts" class="historian-insight-counts">
+                <!-- Populated by JS -->
+              </div>
+            </div>
+
+            <!-- Duplicate Detection Panel -->
+            <div class="historian-dashboard-panel" id="dup-panel">
+              <div class="historian-panel-header">
+                <span class="historian-panel-title">Duplicate Detection</span>
+                <button id="dup-scan-btn" class="historian-action-btn" title="Scan embeddings for near-duplicate conversations (centroid cosine similarity)">Scan for Duplicates</button>
+              </div>
+              <div id="dup-status" class="historian-embed-status">
+                <div class="historian-embed-counts">
+                  <span id="dup-pair-count" class="historian-embed-number">—</span>
+                  <span class="historian-embed-label">pair<span id="dup-pair-s">s</span> flagged</span>
+                </div>
+                <div id="dup-bar-wrap" class="historian-embed-bar-wrap" style="display:none">
+                  <div id="dup-bar" class="historian-embed-bar"></div>
+                </div>
+                <div id="dup-progress-text" class="historian-embed-progress-text"></div>
+              </div>
+              <div id="dup-threshold-row" style="margin-top:8px; font-size:11px; color:var(--nn-text-secondary); display:flex; align-items:center; gap:8px">
+                <label for="dup-threshold" title="Minimum word-3-gram text overlap between two conversations for them to count as duplicates. 0.80 = 80% of the actual message text must match. Lower = more permissive (catches near-dupes with small edits).">text overlap</label>
+                <input id="dup-threshold" type="number" min="0.50" max="1.00" step="0.05" value="0.80" style="width:70px; background:transparent; border:1px solid var(--nn-border); color:var(--nn-text); padding:2px 4px; font-family:inherit; font-size:11px" title="Jaccard threshold on word 3-grams of normalized message text. 0.80 = 80% overlap required." />
+                <button id="dup-review-btn" class="historian-action-btn" style="margin-left:auto; font-size:11px" title="Open review panel to see flagged pairs">Review Pairs</button>
+              </div>
+            </div>
+
+            <!-- Corpus Hygiene Pipeline Panel -->
+            <div class="historian-dashboard-panel" id="pipeline-panel">
+              <div class="historian-panel-header">
+                <span class="historian-panel-title">Corpus Hygiene Pipeline</span>
+                <button id="pipeline-refresh-btn" class="historian-action-btn" style="font-size:11px" title="Refresh stage counts">Refresh</button>
+              </div>
+              <div id="pipeline-stage-list" style="padding: 4px 2px; font-size: 11px">
+                <!-- Populated by JS -->
+              </div>
+              <div id="pipeline-progress-text" class="historian-embed-progress-text" style="margin-top:6px"></div>
+            </div>
+
+            <!-- Topic Clusters Panel -->
+            <div class="historian-dashboard-panel" id="cluster-panel">
+              <div class="historian-panel-header">
+                <span class="historian-panel-title">Topic Clusters</span>
+                <button id="cluster-rebuild-btn" class="historian-action-btn" style="font-size:11px" title="Rebuild clusters from embeddings (1-3 min)">Rebuild</button>
+              </div>
+              <div id="cluster-summary" style="font-size:11px; color:var(--nn-text-secondary); padding:2px 2px 6px 2px"></div>
+              <div id="cluster-list" style="max-height:240px; overflow-y:auto; font-size:11px">
                 <!-- Populated by JS -->
               </div>
             </div>
@@ -491,6 +589,27 @@
       </div>
     </div>
 
+    <!-- ============================================================
+         Duplicate Pair Review Modal
+         ============================================================ -->
+    <div id="dup-review-modal" class="overlay hidden">
+      <div class="goal-modal-panel" style="max-width: 960px; width: 90vw; max-height: 86vh; overflow: hidden; display: flex; flex-direction: column">
+        <div class="settings-header" style="display:flex; align-items:center; gap:8px">
+          <h2 style="margin-right:auto">Near-Duplicate Pairs</h2>
+          <button id="dup-keep-longer-btn" class="settings-btn" title="For every pair, delete the shorter conversation and keep the longer one. Equal-length pairs are left alone for manual review.">Keep Longer (bulk)</button>
+          <button id="dup-resolve-equal-btn" class="settings-btn" title="Resolve equal-message-count pairs using tiebreakers: starred > total text length > imported_at > id. Deletes the loser.">Resolve Equal (bulk)</button>
+          <button id="dup-review-close" class="icon-btn" title="Close">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12 19 6.41z" fill="currentColor"/></svg>
+          </button>
+        </div>
+        <div id="dup-review-summary" style="padding: 8px 16px; font-size: 12px; color: var(--nn-text-secondary); border-bottom: 1px solid var(--nn-border)"></div>
+        <div id="dup-review-body" class="settings-body" style="flex: 1; overflow-y: auto; padding: 8px 16px">
+          <div id="dup-review-empty" style="padding: 20px; text-align: center; color: var(--nn-text-secondary)">No pairs loaded yet. Run a scan first.</div>
+          <div id="dup-review-list"></div>
+        </div>
+      </div>
+    </div>
+
     <!-- Settings Modal -->
     <div id="settings-modal" class="overlay hidden">
       <div class="settings-panel">
@@ -530,6 +649,32 @@
           </section>
 
           <section class="settings-section">
+            <h3>API Keys</h3>
+            <p class="settings-hint" style="margin-bottom:10px">Paste your API keys here. Saved to .env file in the project root.</p>
+
+            <div class="api-key-row">
+              <label class="settings-label" for="apikey-zai">Z.ai (GLM)</label>
+              <input type="password" id="apikey-zai" class="settings-input" placeholder="ZAI_API_KEY" spellcheck="false" autocomplete="off">
+              <button class="icon-btn apikey-toggle" data-target="apikey-zai" title="Show/hide">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z" fill="currentColor"/></svg>
+              </button>
+            </div>
+
+            <div class="api-key-row">
+              <label class="settings-label" for="apikey-minimax">MiniMax</label>
+              <input type="password" id="apikey-minimax" class="settings-input" placeholder="MINIMAX_API_KEY" spellcheck="false" autocomplete="off">
+              <button class="icon-btn apikey-toggle" data-target="apikey-minimax" title="Show/hide">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z" fill="currentColor"/></svg>
+              </button>
+            </div>
+
+            <div class="provider-row" style="margin-top:10px">
+              <button id="save-api-keys" class="settings-btn">Save API Keys</button>
+              <span id="apikey-save-status" class="provider-status"></span>
+            </div>
+          </section>
+
+          <section class="settings-section">
             <h3>Import Analysis</h3>
             <label class="toggle-label">
               <input type="checkbox" id="ai-auto-analyze" checked>
@@ -558,7 +703,7 @@
           <section class="settings-section">
             <h3>Analysis</h3>
             <div class="settings-actions">
-              <button id="reprocess-all-btn" class="settings-btn">Reprocess All Conversations</button>
+              <button id="reprocess-all-btn" class="settings-btn">Refresh Analysis</button>
               <span id="reprocess-status" class="provider-status"></span>
             </div>
             <p class="settings-hint">Run sentiment, skill extraction, and achievement detection on all imported conversations</p>

@@ -1,5 +1,65 @@
 # ConvoLens Changelog
 
+## v6.1.3 - 2026-04-21 22:08
+
+### Dup Scan — Raised Default Threshold (0.95 → 0.99)
+- User visual review of first scan surfaced many false positives at 0.95: "Dark Mode PC Dashboard UI Breakdown" vs "IQOON Beta Futuristic Dark Dashboard Theme" (sim 0.9634), "Server Sentience" vs "Cybersecurity Path for AI Hacker" (0.9627), "Cortana Voice Recognition Test" vs "Quantum AI: Cortana's Evolving Consciousness" (0.9625), "Prompt Compression" vs "SWARM Framework" (0.9607), etc. Topical overlap, not duplicates.
+- Root cause: `nomic-embed-text` produces high base cosine similarity (~0.85-0.95) for well-formed technical English chats that share any domain terms. Centroid averaging over a full conversation further smooths out per-chunk specificity, so two unrelated convs in the same domain cluster sit above 0.95 by accident. Threshold 0.95 was too permissive for this embedding model on this corpus.
+- Bumped default threshold from 0.95 to 0.99 across: `lib/embeddings.js` (both `findDuplicatesByCentroid` and `findDuplicatesForConversations` defaults, plus jsdoc), `main.js` (import auto-scan at line ~433, embed-all auto-scan at line ~1062, and IPC `dup-scan-embeddings` handler default at line ~804), `renderer/index.html` threshold input (`value="0.99"`, `step=0.005`, `min=0.90`, wider width and explanatory title tooltip).
+- Rationale for 0.99: re-imports of the same conversation produce essentially identical centroids (floating-point rounding only) and score ~0.999+. 0.99 catches those without admitting topical neighbors. Lowering the UI input re-opens the softer near-dup zone for manual fishing.
+- Cleaned the 53 polluted `duplicate_pairs` rows left over from the 0.95 scan (`DELETE FROM duplicate_pairs WHERE match_type='embedding_centroid'`). Next scan starts clean.
+
+## v6.1.2 - 2026-04-21 22:04
+
+### Dup Scan — Orphan Embedding FK Crash Fix
+- Manual full scan crashed after writing 53 pairs with `SQLITE_CONSTRAINT_FOREIGNKEY` at `lib/database.js:1124` (`saveDuplicatePair`). Root cause: `embeddings` table had 13,631 distinct `conversation_id` values but `conversations` only had 12,617 — 1,014 orphan embedding IDs from pre-CASCADE deletions. Centroid builder blindly grouped by `conversation_id`, then tried to insert pairs where one side had no matching `conversations` row, tripping the FK on `duplicate_pairs.conversation_id_a/b`.
+- Added `getValidConversationIdSet()` helper in `lib/database.js` returning a `Set<string>` of live conversation ids.
+- `_buildConversationCentroids()` in `lib/embeddings.js` now fetches the valid-id set up front and skips any embedding chunk whose `conversation_id` isn't in it. Logs the skip count (`[Embeddings] Skipped N orphan embedding chunks`). Both the full scan and incremental `findDuplicatesForConversations` path get the fix for free since they share the centroid builder.
+- Added `deleteOrphanEmbeddings()` helper for optional cleanup of the orphan rows (not auto-run — data-deleting, user's call).
+
+## v6.1.1 - 2026-04-21 21:55
+
+### Near-Duplicate Detection — Auto-Scan on Import / Embed Completion
+- New `EmbeddingsPipeline.findDuplicatesForConversations(newConvIds, { threshold, onProgress })` in `lib/embeddings.js` — incremental O(K × N) scan comparing each new conversation's centroid against every other centroid. Skips pairs already present in `duplicate_pairs` (match_type='embedding_centroid') so append-only semantics hold across many import cycles. Does NOT clear existing rows (unlike the manual full-scan path).
+- Added `_dupScanning` single-flight lock on the pipeline (guards both the full and incremental scans) and a public `isDupScanning()` probe.
+- Import path hook in `main.js` Step 5b (~line 432): after `embedAll` resolves for a post-import batch, auto-trigger `findDuplicatesForConversations(newConvIds)`. Emits `dup-scan-progress` during the run and `dup-auto-scan-complete` with `{scanned, pairsFound, durationMs, trigger:'import'}` when done.
+- Manual embed path (`historian-embed-all` IPC at main.js:1049-1081) now also snapshots embedded conv IDs pre/post, diffs to find newly-embedded convs, and fires the same auto-scan with `trigger:'embed-all'`.
+- Preload bridge: new `onDupAutoScanComplete(callback)` event subscription in `preload.js`.
+- Dashboard wiring in `renderer/app.js`: on `dup-auto-scan-complete` event, refresh the pair-count badge from DB, show per-trigger progress text ("auto-scan (import) · 12 new · 3 new pairs · 0.8s"), toast notification when new pairs are found.
+- Validated via electron-node standalone: 3 new convs scanned against 3 existing, 3 pairs found (N1~X1, N1~N3 intra-batch, N3~X1), orthogonal N2 correctly excluded, re-run of the same IDs returns 0 new pairs (existing-skip), single-flight lock in place.
+- **Why event-driven not polling**: a continuous background loop would rescan unchanged data forever. Centroids only change when embeddings change, which only happens on import. "Zero duplicates" is a user-resolution steady state (delete/dismiss pairs), not something a scanner can reach by running more often.
+- Backups: `lib/embeddings.js.backup.20260421_214955`, `main.js.backup.20260421_214955`, `preload.js.backup.20260421_214955`, `renderer/app.js.backup.20260421_214955`.
+
+## v6.1.0 - 2026-04-21 21:42
+
+### Near-Duplicate Detection — Embedding Centroid Cosine Similarity
+- New `EmbeddingsPipeline.findDuplicatesByCentroid({ threshold, clearExisting, onProgress })` in `lib/embeddings.js:400-501`. Builds one centroid per conversation by averaging its chunk embeddings, then does all-pairs cosine similarity via precomputed L2 norms. Pairs at or above the threshold (default 0.95) are written to `duplicate_pairs` with `match_type='embedding_centroid'`. `clearExisting=true` wipes prior rows of the same type first so re-runs are idempotent. Yields to the event loop every 200 outer iterations so UI progress paints.
+- New DB helpers in `lib/database.js`: `clearDuplicatePairsByType(matchType)`, `getDuplicatePairStats()`, `getAllDuplicatePairsWithTitles(limit)`, `deleteDuplicatePair(pairId)` (lines ~1144-1200).
+- IPC handlers in `main.js`: `dup-scan-embeddings` (runs the scan, streams progress via `dup-scan-progress`), `dup-list-pairs`, `dup-delete-pair`, `dup-clear-type`. Inserted before the existing `db-get-duplicates` handler.
+- Preload bridge in `preload.js`: `dupScanEmbeddings`, `dupListPairs`, `dupDeletePair`, `dupClearType`, `onDupScanProgress`.
+- Dashboard UI: new "Duplicate Detection" panel in `renderer/index.html` (pair count, progress bar, threshold input, Review Pairs button). Review modal at the same file lists all flagged pairs with titles/source/msg counts/similarity; actions are "Dismiss Pair" (remove from `duplicate_pairs`), "Delete A", "Delete B" (cascade-deletes the losing conversation via existing `db-delete-conversation`).
+- Renderer wiring in `renderer/app.js` inside `bindDupUI` IIFE — threshold input clamped to 0.5–1.0, progress subscription, modal open/close, click delegation for pair actions, initial pair count load on page ready.
+- Validated via electron-node standalone script: centroid math correct, near-dup found (sim ≈ 1.0), orthogonal conv excluded, clear-by-type returns 1, re-run is idempotent (total stays at 1), stricter threshold reduces hits, progress events stream correctly with `done` as final phase.
+- Backups: `lib/embeddings.js.backup.20260421_213553`, `lib/database.js.backup.20260421_213553`, `main.js.backup.20260421_213553`, `preload.js` unchanged pre-existing state, `renderer/index.html.backup.20260421_213553`, `renderer/app.js.backup.20260421_213553`.
+- **Cost note**: at 12,618 conversations × 768-dim centroids, full scan is ~80M dot products, expected ~2 minutes wall-clock. No LLM calls, runs entirely on CPU against already-computed embeddings.
+
+## v6.0.2 - 2026-04-21 20:12
+
+### Import Dedupe — id-collision crash fix
+- `insertConversation` in `lib/database.js` previously deduped only by `content_hash`, then blindly `INSERT`ed with `conv.id` as PK. A conversation already in the DB under the same id but with different content (e.g. skeleton row from prior `parseGrokIndex` vs full `parseRawGrokExport` content) slipped past hash-dedupe and crashed the insert with `UNIQUE constraint failed: conversations.id`.
+- Added `_stmts.findById` prepared statement (`lib/database.js:322-324`) and an id-existence pre-check right after the hash check (`lib/database.js:681-688`). Id collision → `{ inserted: false, duplicateOf, reason: 'id_collision' }`, same semantics as hash collision.
+- Validated via standalone electron-node script: fresh insert OK, same-id different-content returns duplicate with `reason: 'id_collision'`, same-content different-id still caught by hash dedupe.
+- Triggered by Grok xAI export import (1094 convs, 1 errored on `76c27f24-…` "Audio Connection Check" which already existed in DB as a partial from an earlier index-style import).
+- Backup: `lib/database.js.backup.20260421_201200`, DB `archive/db-backups/20260421_201200-pre-dedupe-fix.db`.
+
+## v6.0.1 - 2026-04-16 23:55
+
+### Historian — Model Upgrade + Query Decomposition + Parallel Tool Execution
+- Historian model upgraded `glm-5-turbo` → `glm-5.1` (`lib/historian.js:11`) — stronger planning/decomposition, fewer broad greedy searches
+- System prompt now explicitly instructs decomposition: "one distinct sub-question = one tool call, prefer 5-8 narrow parallel queries over 1-2 broad ones" with worked example and search_text-vs-search_semantic guidance (`lib/historian.js:_buildSystemPrompt`)
+- Tool execution loop parallelized: `for...of await` → `Promise.all` over all tool_calls in a single assistant message (`lib/historian.js:315-344`). Each tool failure isolated via per-call catch so one bad tool can't tank the batch. Assistant tool_calls message preserves OpenAI contract; tool_call_id keeps tool result association order-independent.
+- Backup: `lib/historian.js.backup.20260416_*`
+
 ## v6.0.0 - 2026-03-27 21:30
 
 ### mind-sight Feature Port — Analysis Engine, Analytics, Goals, System Tray

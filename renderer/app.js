@@ -269,12 +269,16 @@
     searchResults: null,
     sortOrder: 'newest',
     sourceFilter: 'all',
+    hideJunk: true,
+    hideEval: true,
     settingsOpen: false,
     historianMessages: [],
     historianLoading: false,
     analyticsData: null,
     goals: [],
-    editingGoal: null
+    editingGoal: null,
+    selectedConvIds: new Set(),
+    currentChatSessionId: null
   };
 
   // --- DOM References --------------------------------------------------------
@@ -324,6 +328,16 @@
 
     // Historian view DOM
     dom.historianView = document.getElementById('historian-view');
+    dom.chatView = document.getElementById('chat-view');
+    dom.insightsView = document.getElementById('insights-view');
+    dom.navChatBtn = document.getElementById('nav-chat-btn');
+    dom.navInsightsBtn = document.getElementById('nav-insights-btn');
+    dom.navBrowseBtn = document.querySelector('.sidebar-nav-item[data-view="browse"]');
+    dom.chatSessionsSidebar = document.getElementById('chat-sessions-sidebar');
+    dom.chatSessionsList = document.getElementById('chat-sessions-list');
+    dom.chatSessionsCollapse = document.getElementById('chat-sessions-collapse');
+    dom.chatSessionsExpand = document.getElementById('chat-sessions-expand');
+    dom.chatNewBtn = document.getElementById('chat-new-btn');
     dom.historianInput = document.getElementById('historian-input');
     dom.historianClearBtn = document.getElementById('historian-clear-btn');
     dom.historianMessages = document.getElementById('historian-messages');
@@ -363,8 +377,9 @@
 
   // --- Toast Notifications ---------------------------------------------------
 
-  function showToast(message, type) {
+  function showToast(message, type, duration) {
     type = type || 'info';
+    duration = duration || 4000;
     var container = dom.toastContainer;
     if (!container) {
       container = document.createElement('div');
@@ -384,14 +399,13 @@
       toast.classList.add('toast-visible');
     });
 
-    // Auto-dismiss after 3 seconds
     setTimeout(function () {
       toast.classList.remove('toast-visible');
       toast.classList.add('toast-hiding');
       setTimeout(function () {
         if (toast.parentNode) toast.parentNode.removeChild(toast);
       }, 300);
-    }, 3000);
+    }, duration);
   }
 
   // --- Import Handling -------------------------------------------------------
@@ -426,19 +440,19 @@
     var parts = [];
     if (inserted > 0) parts.push(inserted + ' imported');
     if (duplicates > 0) parts.push(duplicates + ' duplicate' + (duplicates !== 1 ? 's' : '') + ' skipped');
-    if (errors > 0) {
-      parts.push(errors + ' error' + (errors !== 1 ? 's' : ''));
-      // Show error details if available
-      var details = importResult.errorDetails;
-      if (Array.isArray(details) && details.length > 0) {
-        parts.push('(' + details.slice(0, 3).join('; ') + ')');
-      }
-    }
+    if (errors > 0) parts.push(errors + ' error' + (errors !== 1 ? 's' : ''));
 
-    if (parts.length > 0) {
-      var toastType = errors > 0 ? 'error' : (duplicates > 0 ? 'info' : 'success');
-      showToast(parts.join(', '), toastType);
-    }
+    if (parts.length === 0) parts.push('No conversations found');
+    // Always show the import report modal
+    setTimeout(function () {
+      showImportReport({
+        inserted: inserted,
+        duplicates: duplicates,
+        errors: errors,
+        total: total,
+        errorDetails: (importResult.errorDetails || []).slice(0, 50)
+      });
+    }, 100);
 
     // Refresh everything from DB
     if (inserted > 0) {
@@ -446,11 +460,9 @@
       await refreshList();
       await updateStatsBar();
       await updateSourceFilterDropdown();
-      // Show historian view if no conversation is currently selected
-      if (!state.currentConversation && dom.historianView) {
-        dom.historianView.classList.remove('hidden');
-        loadHistorianDashboard();
-        loadGoals();
+      // After import, default back to insights view
+      if (!state.currentConversation && state.switchView) {
+        state.switchView('insights');
       }
     }
   }
@@ -530,6 +542,8 @@
         var conversations = await window.electronAPI.dbGetConversations({
           sort: state.sortOrder,
           source: state.sourceFilter !== 'all' ? state.sourceFilter : null,
+          hideJunk: state.hideJunk,
+          hideEval: state.hideEval,
           limit: 500
         });
         state.conversations = conversations || [];
@@ -565,7 +579,31 @@
       if (state.currentConversation && state.currentConversation.id === conv.id) {
         el.classList.add('active');
       }
+      if (state.selectedConvIds && state.selectedConvIds.has(conv.id)) {
+        el.classList.add('selected');
+      }
       el.dataset.id = conv.id;
+
+      // Multi-select checkbox (visible on hover or when any selected)
+      var checkbox = document.createElement('span');
+      checkbox.className = 'conv-checkbox';
+      if (state.selectedConvIds && state.selectedConvIds.has(conv.id)) {
+        checkbox.classList.add('checked');
+      }
+      (function (convId) {
+        checkbox.addEventListener('click', function (e) {
+          e.stopPropagation();
+          if (!state.selectedConvIds) state.selectedConvIds = new Set();
+          if (state.selectedConvIds.has(convId)) {
+            state.selectedConvIds.delete(convId);
+          } else {
+            state.selectedConvIds.add(convId);
+          }
+          renderConversationList(state.conversations);
+          updateMultiSelectBar();
+        });
+      })(conv.id);
+      el.appendChild(checkbox);
 
       // Title
       var titleEl = document.createElement('div');
@@ -630,15 +668,112 @@
       // Click handler (closure for conv id)
       el.addEventListener('click', (function (convId) {
         return function () {
-          console.log('[DEBUG] Click fired for convId:', convId);
           loadConversation(convId);
         };
       })(conv.id));
+
+      // Right-click context menu
+      (function (convId, convTitle) {
+        el.addEventListener('contextmenu', function (e) {
+          e.preventDefault();
+          showConvContextMenu(e.clientX, e.clientY, convId, convTitle);
+        });
+      })(conv.id, conv.title);
 
       fragment.appendChild(el);
     }
 
     dom.conversationList.appendChild(fragment);
+  }
+
+  // --- Conversation Context Menu & Multi-Select -----------------------------
+
+  function showConvContextMenu(x, y, convId, convTitle) {
+    closeConvContextMenu();
+
+    var menu = document.createElement('div');
+    menu.id = 'conv-context-menu';
+    menu.className = 'context-menu';
+    menu.style.cssText = 'position:fixed;left:' + x + 'px;top:' + y + 'px;z-index:10000;';
+
+    var selectItem = document.createElement('div');
+    selectItem.className = 'context-menu-item';
+    selectItem.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg> Select';
+    selectItem.addEventListener('click', function () {
+      closeConvContextMenu();
+      if (!state.selectedConvIds) state.selectedConvIds = new Set();
+      state.selectedConvIds.add(convId);
+      renderConversationList(state.conversations);
+      updateMultiSelectBar();
+    });
+    menu.appendChild(selectItem);
+
+    document.body.appendChild(menu);
+
+    // Click outside to close
+    setTimeout(function () {
+      document.addEventListener('click', closeConvContextMenu, { once: true });
+    }, 10);
+  }
+
+  function closeConvContextMenu() {
+    var existing = document.getElementById('conv-context-menu');
+    if (existing) existing.remove();
+  }
+
+  function updateMultiSelectBar() {
+    var existing = document.getElementById('multi-select-bar');
+    var count = state.selectedConvIds ? state.selectedConvIds.size : 0;
+
+    if (count === 0) {
+      if (existing) existing.remove();
+      return;
+    }
+
+    if (!existing) {
+      existing = document.createElement('div');
+      existing.id = 'multi-select-bar';
+      existing.className = 'multi-select-bar';
+      document.body.appendChild(existing);
+    }
+
+    existing.innerHTML = '';
+
+    var label = document.createElement('span');
+    label.className = 'multi-select-count';
+    label.textContent = count + ' selected';
+    existing.appendChild(label);
+
+    var delBtn = document.createElement('button');
+    delBtn.className = 'multi-select-btn multi-select-btn-danger';
+    delBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg> Delete';
+    delBtn.addEventListener('click', async function () {
+      if (!confirm('Delete ' + count + ' conversations? This cannot be undone.')) return;
+      var ids = Array.from(state.selectedConvIds);
+      var deleted = 0, failed = 0;
+      for (var i = 0; i < ids.length; i++) {
+        try {
+          var r = await window.electronAPI.dbDeleteConversation(ids[i]);
+          if (r && r.ok) deleted++; else failed++;
+        } catch (_) { failed++; }
+      }
+      state.selectedConvIds.clear();
+      showToast(deleted + ' deleted' + (failed > 0 ? ', ' + failed + ' failed' : ''), failed > 0 ? 'error' : 'success');
+      await refreshList();
+      await updateStatsBar();
+      updateMultiSelectBar();
+    });
+    existing.appendChild(delBtn);
+
+    var clearBtn = document.createElement('button');
+    clearBtn.className = 'multi-select-btn';
+    clearBtn.textContent = 'Clear';
+    clearBtn.addEventListener('click', function () {
+      state.selectedConvIds.clear();
+      renderConversationList(state.conversations);
+      updateMultiSelectBar();
+    });
+    existing.appendChild(clearBtn);
   }
 
   // --- Search Results Rendering ----------------------------------------------
@@ -807,11 +942,16 @@
         items[i].classList.toggle('active', items[i].dataset.id === id);
       }
 
-      // Show conversation view, hide empty state and historian view
+      // Show conversation view, hide all other views
       dom.emptyState.classList.add('hidden');
-      if (dom.historianView) dom.historianView.classList.add('hidden');
+      if (dom.chatView) dom.chatView.classList.add('hidden');
+      if (dom.insightsView) dom.insightsView.classList.add('hidden');
       if (dom.analyticsView) dom.analyticsView.classList.add('hidden');
       dom.conversationView.classList.remove('hidden');
+      // Mark Browse nav as active
+      var navItems = document.querySelectorAll('.sidebar-nav-item');
+      navItems.forEach(function (item) { item.classList.remove('active'); });
+      if (dom.navBrowseBtn) dom.navBrowseBtn.classList.add('active');
       console.log('[DEBUG] conversationView hidden?', dom.conversationView.classList.contains('hidden'), 'emptyState hidden?', dom.emptyState.classList.contains('hidden'));
       console.log('[DEBUG] conversationView offsetHeight:', dom.conversationView.offsetHeight, 'offsetWidth:', dom.conversationView.offsetWidth);
       console.log('[DEBUG] conv title:', conv.title, 'messages:', conv.messages ? conv.messages.length : 0);
@@ -1258,6 +1398,9 @@
 
     state.historianLoading = true;
 
+    // Switch to chat view if not already there
+    if (state.switchView) state.switchView('chat');
+
     // Render user message
     renderHistorianMessage('user', query);
     state.historianMessages.push({ role: 'user', content: query });
@@ -1271,11 +1414,18 @@
     try {
       var result = await window.electronAPI.historianQuery(query);
 
+      if (result && result.error) {
+        renderHistorianMessage('assistant', 'Error: ' + result.error, []);
+        state.historianMessages.push({ role: 'assistant', content: 'Error: ' + result.error });
+        state.historianLoading = false;
+        return;
+      }
       var content = (result && result.content) ? result.content : 'No response received.';
       var toolsUsed = (result && result.toolsUsed) ? result.toolsUsed : [];
 
       renderHistorianMessage('assistant', content, toolsUsed);
       state.historianMessages.push({ role: 'assistant', content: content });
+      if (state.loadChatSessionsList) state.loadChatSessionsList();
     } catch (err) {
       // Remove thinking indicator on error
       var thinkEl = dom.historianMessages.querySelector('.historian-thinking');
@@ -1581,6 +1731,7 @@
       var session = await window.electronAPI.historianGetSession();
       if (!Array.isArray(session) || session.length === 0) return;
       state.historianMessages = session;
+      if (dom.historianView && session.length > 0) dom.historianView.classList.add('chat-active');
       for (var i = 0; i < session.length; i++) {
         var msg = session[i];
         if (msg.role === 'user' || msg.role === 'assistant') {
@@ -1671,6 +1822,19 @@
         console.error('Failed to load AI config:', err);
       }
     }
+
+    // Load API keys into inputs (masked)
+    if (window.electronAPI && window.electronAPI.apiKeysGet) {
+      try {
+        var keys = await window.electronAPI.apiKeysGet();
+        var zaiInput = document.getElementById('apikey-zai');
+        var minimaxInput = document.getElementById('apikey-minimax');
+        if (zaiInput) zaiInput.value = keys.zai || '';
+        if (minimaxInput) minimaxInput.value = keys.minimax || '';
+      } catch (err) {
+        console.error('Failed to load API keys:', err);
+      }
+    }
   }
 
   function hideSettingsModal() {
@@ -1733,7 +1897,7 @@
 
       if (paths.length === 0) return;
 
-      showImportOverlay('Importing dropped files...');
+      showImportOverlay('Scanning and importing...');
 
       // Preferred: send paths to main process for full import pipeline
       if (window.electronAPI && window.electronAPI.importDroppedPaths) {
@@ -1786,6 +1950,77 @@
       if (errors > 0) msg += ', ' + errors + ' error' + (errors !== 1 ? 's' : '');
       showToast(msg, errors > 0 ? 'error' : 'success');
     }
+  }
+
+  // --- Import Report Modal ----------------------------------------------------
+
+  function showImportReport(report) {
+    // Remove existing report modal if present
+    var existing = document.getElementById('import-report-modal');
+    if (existing) existing.remove();
+
+    var overlay = document.createElement('div');
+    overlay.id = 'import-report-modal';
+    overlay.className = 'overlay';
+    overlay.style.zIndex = '9999';
+
+    var panel = document.createElement('div');
+    panel.className = 'settings-panel';
+    panel.style.maxWidth = '600px';
+    panel.style.maxHeight = '80vh';
+    panel.style.display = 'flex';
+    panel.style.flexDirection = 'column';
+
+    // Header
+    var header = document.createElement('div');
+    header.className = 'settings-header';
+    header.innerHTML = '<h2>Import Report</h2>';
+    var closeBtn = document.createElement('button');
+    closeBtn.className = 'icon-btn';
+    closeBtn.title = 'Close';
+    closeBtn.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M19 6.41L17.59 5L12 10.59L6.41 5L5 6.41L10.59 12L5 17.59L6.41 19L12 13.41L17.59 19L19 17.59L13.41 12L19 6.41Z" fill="currentColor"/></svg>';
+    closeBtn.onclick = function () { overlay.remove(); };
+    header.appendChild(closeBtn);
+    panel.appendChild(header);
+
+    // Stats summary
+    var stats = document.createElement('div');
+    stats.className = 'settings-body';
+    stats.style.overflowY = 'auto';
+
+    var summaryHtml = '<section class="settings-section"><h3>Summary</h3><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:13px;">';
+    summaryHtml += '<div><span style="color:var(--nn-text-secondary)">Total files:</span> ' + report.total + '</div>';
+    summaryHtml += '<div><span style="color:var(--nn-accent-green,#4caf50)">Imported:</span> ' + report.inserted + '</div>';
+    summaryHtml += '<div><span style="color:var(--nn-text-secondary)">Duplicates:</span> ' + report.duplicates + '</div>';
+    summaryHtml += '<div><span style="color:var(--nn-accent-red,#f44336)">Errors:</span> ' + report.errors + '</div>';
+    summaryHtml += '</div></section>';
+
+    // Error details
+    if (report.errorDetails.length > 0) {
+      summaryHtml += '<section class="settings-section"><h3>Errors (' + report.errorDetails.length + ')</h3>';
+      var showMax = Math.min(report.errorDetails.length, 50);
+      summaryHtml += '<div style="max-height:300px;overflow-y:auto;font-size:11px;font-family:monospace;background:var(--nn-bg-elevated);border-radius:6px;padding:8px;">';
+      for (var i = 0; i < showMax; i++) {
+        var detail = report.errorDetails[i];
+        if (typeof detail === 'string') {
+          summaryHtml += '<div style="padding:2px 0;border-bottom:1px solid var(--nn-border);color:var(--nn-text-secondary)">' + detail.replace(/</g, '&lt;') + '</div>';
+        }
+      }
+      if (report.errorDetails.length > showMax) {
+        summaryHtml += '<div style="padding:6px 0;color:var(--nn-text-tertiary);font-style:italic">... and ' + (report.errorDetails.length - showMax) + ' more</div>';
+      }
+      summaryHtml += '</div></section>';
+    }
+
+    stats.innerHTML = summaryHtml;
+    panel.appendChild(stats);
+    overlay.appendChild(panel);
+    document.body.appendChild(overlay);
+
+    // Close on overlay click
+    overlay.addEventListener('click', function (e) {
+      if (e.target === overlay) overlay.remove();
+    });
   }
 
   // --- About Modal -----------------------------------------------------------
@@ -1941,10 +2176,464 @@
       });
     }
 
+    // Refresh Analysis button (sidebar footer)
+    var refreshBtn = document.getElementById('refresh-analysis-btn');
+    if (refreshBtn) {
+      refreshBtn.addEventListener('click', function () {
+        if (!window.electronAPI || !window.electronAPI.analyticsReprocessAll) return;
+        refreshBtn.classList.add('processing');
+        refreshBtn.disabled = true;
+        showToast('Refreshing analysis...', 'info');
+        window.electronAPI.analyticsReprocessAll().then(function (result) {
+          refreshBtn.classList.remove('processing');
+          refreshBtn.disabled = false;
+          if (result && result.ok) {
+            showToast('Analysis refreshed', 'success');
+          } else {
+            showToast('Analysis failed: ' + (result && result.error || 'Unknown'), 'error');
+          }
+        });
+      });
+    }
+
+    // ───────── Duplicate Detection (dashboard) ─────────
+    (function bindDupUI() {
+      var scanBtn = document.getElementById('dup-scan-btn');
+      var reviewBtn = document.getElementById('dup-review-btn');
+      var thresholdInput = document.getElementById('dup-threshold');
+      var pairCountEl = document.getElementById('dup-pair-count');
+      var pairSEl = document.getElementById('dup-pair-s');
+      var barWrap = document.getElementById('dup-bar-wrap');
+      var bar = document.getElementById('dup-bar');
+      var progressText = document.getElementById('dup-progress-text');
+      var modal = document.getElementById('dup-review-modal');
+      var modalClose = document.getElementById('dup-review-close');
+      var listEl = document.getElementById('dup-review-list');
+      var emptyEl = document.getElementById('dup-review-empty');
+      var summaryEl = document.getElementById('dup-review-summary');
+
+      if (!window.electronAPI || !scanBtn) return;
+
+      function setPairCount(n) {
+        if (pairCountEl) pairCountEl.textContent = String(n);
+        if (pairSEl) pairSEl.textContent = (n === 1 ? '' : 's');
+      }
+
+      // Live progress for the two-stage pipeline (centroid → validate)
+      if (window.electronAPI.onDupScanProgress) {
+        window.electronAPI.onDupScanProgress(function (p) {
+          if (!p) return;
+          barWrap.style.display = 'block';
+          var pct = p.total > 0 ? Math.min(100, Math.round((p.current / p.total) * 100)) : 0;
+          var stageLabel = p.stage === 'validate' ? '[2/2 text overlap]' : (p.stage === 'centroid' ? '[1/2 centroid]' : '');
+          if (p.phase === 'loading') {
+            if (bar) bar.style.width = '0%';
+            progressText.textContent = stageLabel + ' loading vectors…';
+          } else if (p.phase === 'scanning') {
+            if (bar) bar.style.width = pct + '%';
+            progressText.textContent = stageLabel + ' ' + p.current + ' / ' + p.total + ' · ' + p.pairsFound + ' candidate' + (p.pairsFound === 1 ? '' : 's');
+            setPairCount(p.pairsFound);
+          } else if (p.phase === 'starting' || p.phase === 'validating') {
+            if (bar) bar.style.width = pct + '%';
+            var kept = p.kept || 0;
+            var dropped = p.dropped || 0;
+            progressText.textContent = stageLabel + ' ' + p.current + ' / ' + p.total + ' · kept ' + kept + ' · dropped ' + dropped;
+            setPairCount(kept);
+          } else if (p.phase === 'done') {
+            if (bar) bar.style.width = '100%';
+            if (typeof p.kept === 'number') {
+              progressText.textContent = 'done · kept ' + p.kept + ' · dropped ' + (p.dropped || 0) + ' · ' + (p.durationMs / 1000).toFixed(1) + 's';
+              setPairCount(p.kept);
+            } else {
+              progressText.textContent = 'done · ' + (p.pairsFound || 0) + ' pair' + ((p.pairsFound || 0) === 1 ? '' : 's') + ' · ' + (p.durationMs / 1000).toFixed(1) + 's';
+              setPairCount(p.pairsFound || 0);
+            }
+          }
+        });
+      }
+
+      // Scan button — runs the full two-stage pipeline end-to-end
+      scanBtn.addEventListener('click', async function () {
+        if (!window.electronAPI.dupScanEmbeddings) return;
+        var minJaccard = parseFloat(thresholdInput && thresholdInput.value) || 0.8;
+        if (minJaccard < 0.5) minJaccard = 0.5;
+        if (minJaccard > 1.0) minJaccard = 1.0;
+        scanBtn.disabled = true;
+        scanBtn.textContent = 'Scanning…';
+        barWrap.style.display = 'block';
+        if (bar) bar.style.width = '0%';
+        progressText.textContent = 'starting…';
+        try {
+          var result = await window.electronAPI.dupScanEmbeddings({ minJaccard: minJaccard });
+          if (result && result.error) {
+            progressText.textContent = 'error: ' + result.error;
+          } else {
+            setPairCount(result.kept || 0);
+            progressText.textContent = 'done · ' + (result.candidates || 0) + ' candidates → ' + (result.kept || 0) + ' real dupes (dropped ' + (result.dropped || 0) + ') · ' + ((result.durationMs || 0) / 1000).toFixed(1) + 's · overlap≥' + minJaccard;
+          }
+        } catch (err) {
+          progressText.textContent = 'error: ' + (err && err.message || err);
+        } finally {
+          scanBtn.disabled = false;
+          scanBtn.textContent = 'Scan for Duplicates';
+        }
+      });
+
+      // Review button
+      async function openReview() {
+        modal.classList.remove('hidden');
+        listEl.innerHTML = '';
+        summaryEl.textContent = 'loading…';
+        emptyEl.style.display = 'none';
+        var res = await window.electronAPI.dupListPairs(500);
+        if (!res || res.error) {
+          summaryEl.textContent = 'error: ' + (res && res.error || 'unknown');
+          return;
+        }
+        var pairs = res.pairs || [];
+        var stats = res.stats || { total: 0, byType: [] };
+        summaryEl.textContent = stats.total + ' pair' + (stats.total === 1 ? '' : 's') + ' total' +
+          (stats.byType.length ? ' — ' + stats.byType.map(function (b) { return b.match_type + ':' + b.n; }).join(', ') : '') +
+          (pairs.length < stats.total ? ' · showing top ' + pairs.length : '');
+        if (pairs.length === 0) {
+          emptyEl.style.display = 'block';
+          emptyEl.textContent = 'No duplicate pairs recorded yet. Run a scan first.';
+          return;
+        }
+        var html = '';
+        for (var i = 0; i < pairs.length; i++) {
+          var p = pairs[i];
+          var sim = (typeof p.similarity_score === 'number') ? p.similarity_score.toFixed(4) : '—';
+          html += '<div class="dup-pair-row" data-pair-id="' + p.pair_id + '" style="padding:8px 10px; border:1px solid var(--nn-border); border-radius:6px; margin-bottom:8px; font-size:12px">' +
+            '<div style="display:flex; justify-content:space-between; align-items:baseline; margin-bottom:6px">' +
+              '<span style="color:var(--nn-accent); font-weight:600">sim ' + sim + '</span>' +
+              '<span style="color:var(--nn-text-secondary); font-size:10px">' + escapeHtml(p.match_type) + '</span>' +
+            '</div>' +
+            '<div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px">' +
+              '<div><div style="color:var(--nn-text-secondary); font-size:10px">A · ' + escapeHtml(p.source_a) + ' · ' + p.msgs_a + ' msgs</div><div class="dup-link" data-cid="' + p.id_a + '" style="cursor:pointer; text-decoration:underline">' + escapeHtml(p.title_a || '(untitled)') + '</div></div>' +
+              '<div><div style="color:var(--nn-text-secondary); font-size:10px">B · ' + escapeHtml(p.source_b) + ' · ' + p.msgs_b + ' msgs</div><div class="dup-link" data-cid="' + p.id_b + '" style="cursor:pointer; text-decoration:underline">' + escapeHtml(p.title_b || '(untitled)') + '</div></div>' +
+            '</div>' +
+            '<div style="margin-top:6px; display:flex; gap:6px; justify-content:flex-end">' +
+              '<button class="dup-delete-pair settings-btn" data-pair-id="' + p.pair_id + '" style="font-size:10px; padding:3px 8px">Dismiss Pair</button>' +
+              '<button class="dup-delete-conv settings-btn settings-btn-danger" data-cid="' + p.id_a + '" data-pair-id="' + p.pair_id + '" style="font-size:10px; padding:3px 8px">Delete A</button>' +
+              '<button class="dup-delete-conv settings-btn settings-btn-danger" data-cid="' + p.id_b + '" data-pair-id="' + p.pair_id + '" style="font-size:10px; padding:3px 8px">Delete B</button>' +
+            '</div>' +
+          '</div>';
+        }
+        listEl.innerHTML = html;
+      }
+
+      function escapeHtml(s) {
+        if (s == null) return '';
+        return String(s).replace(/[&<>"']/g, function (c) {
+          return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
+      }
+
+      reviewBtn && reviewBtn.addEventListener('click', openReview);
+
+      // Bulk "Resolve Equal" — tiebreaker cascade for same-msg-count pairs
+      var resolveEqualBtn = document.getElementById('dup-resolve-equal-btn');
+      if (resolveEqualBtn && window.electronAPI.dupResolveEqual) {
+        resolveEqualBtn.addEventListener('click', async function () {
+          var listRes = await window.electronAPI.dupListPairs(100000);
+          if (!listRes || listRes.error) { alert('could not load pairs: ' + (listRes && listRes.error)); return; }
+          var pairs = listRes.pairs || [];
+          var equalCount = 0;
+          for (var i = 0; i < pairs.length; i++) if (pairs[i].msgs_a === pairs[i].msgs_b) equalCount++;
+          if (equalCount === 0) { alert('No equal-message-count pairs to resolve.'); return; }
+          var msg = 'Resolve ' + equalCount + ' equal-length pair' + (equalCount===1?'':'s') + ' using tiebreakers:\n' +
+            '  1. starred wins\n  2. longer total text wins\n  3. newer imported_at wins\n  4. alphabetical id (last resort)\n\n' +
+            'Deletes the loser. Cascades (messages, embeddings, analysis, pair rows). Irreversible.\n\nProceed?';
+          if (!confirm(msg)) return;
+          resolveEqualBtn.disabled = true;
+          resolveEqualBtn.textContent = 'Working…';
+          try {
+            var stats = await window.electronAPI.dupResolveEqual();
+            if (stats && stats.error) {
+              alert('error: ' + stats.error);
+            } else {
+              if (typeof showToast === 'function') {
+                showToast('Deleted ' + stats.deleted + ' convs · by star:' + stats.resolvedByStar + ' · by text-len:' + stats.resolvedByTextLen + ' · by import:' + stats.resolvedByImportedAt + ' · by id:' + stats.resolvedById, 'success');
+              }
+              setPairCount(stats.pairsRemaining);
+              openReview();
+            }
+          } catch (err) {
+            alert('error: ' + (err && err.message || err));
+          } finally {
+            resolveEqualBtn.disabled = false;
+            resolveEqualBtn.textContent = 'Resolve Equal (bulk)';
+          }
+        });
+      }
+
+      // Bulk "Keep Longer" — for every pair, delete the shorter conv
+      var keepLongerBtn = document.getElementById('dup-keep-longer-btn');
+      if (keepLongerBtn && window.electronAPI.dupKeepLonger) {
+        keepLongerBtn.addEventListener('click', async function () {
+          // Preview first
+          var listRes = await window.electronAPI.dupListPairs(100000);
+          if (!listRes || listRes.error) { alert('could not load pairs: ' + (listRes && listRes.error)); return; }
+          var pairs = listRes.pairs || [];
+          var toDelete = 0, equal = 0;
+          for (var i = 0; i < pairs.length; i++) {
+            if (pairs[i].msgs_a === pairs[i].msgs_b) equal++;
+            else toDelete++;
+          }
+          var msg = 'For each pair, delete the conversation with fewer messages.\n\n' +
+            pairs.length + ' total pairs\n' +
+            '  • ' + toDelete + ' will have the shorter side deleted\n' +
+            '  • ' + equal + ' are equal-length and left alone\n\n' +
+            'This cascades: deleting a conversation removes its messages, embeddings, analysis, and pair rows. Irreversible.\n\n' +
+            'Proceed?';
+          if (!confirm(msg)) return;
+          keepLongerBtn.disabled = true;
+          keepLongerBtn.textContent = 'Working…';
+          try {
+            var stats = await window.electronAPI.dupKeepLonger();
+            if (stats && stats.error) {
+              alert('error: ' + stats.error);
+            } else {
+              if (typeof showToast === 'function') {
+                showToast('Deleted ' + stats.deleted + ' shorter convs · ' + stats.skippedEqual + ' equal-length pairs remain', 'success');
+              }
+              setPairCount(stats.pairsRemaining);
+              openReview(); // refresh the list
+            }
+          } catch (err) {
+            alert('error: ' + (err && err.message || err));
+          } finally {
+            keepLongerBtn.disabled = false;
+            keepLongerBtn.textContent = 'Keep Longer (bulk)';
+          }
+        });
+      }
+      modalClose && modalClose.addEventListener('click', function () { modal.classList.add('hidden'); });
+      modal && modal.addEventListener('click', function (e) { if (e.target === modal) modal.classList.add('hidden'); });
+
+      // Delegate row actions
+      listEl && listEl.addEventListener('click', async function (e) {
+        var t = e.target;
+        if (t.classList.contains('dup-link')) {
+          var cid = t.getAttribute('data-cid');
+          if (cid && window.electronAPI.dbGetConversation) {
+            modal.classList.add('hidden');
+            // Navigate to conversation — reuse existing selectConversation if present
+            if (typeof selectConversation === 'function') {
+              selectConversation(cid);
+            } else {
+              // Fallback: dispatch a custom event the rest of the app can handle
+              document.dispatchEvent(new CustomEvent('convo-lens:open-conversation', { detail: { id: cid } }));
+            }
+          }
+          return;
+        }
+        if (t.classList.contains('dup-delete-pair')) {
+          var pid = parseInt(t.getAttribute('data-pair-id'), 10);
+          if (!isNaN(pid) && window.electronAPI.dupDeletePair) {
+            await window.electronAPI.dupDeletePair(pid);
+            openReview();
+          }
+          return;
+        }
+        if (t.classList.contains('dup-delete-conv')) {
+          var cid2 = t.getAttribute('data-cid');
+          if (cid2 && window.electronAPI.dbDeleteConversation) {
+            if (confirm('Delete conversation ' + cid2 + '? This cannot be undone.')) {
+              await window.electronAPI.dbDeleteConversation(cid2);
+              openReview();
+            }
+          }
+        }
+      });
+
+      // Initial pair count
+      if (window.electronAPI.dupListPairs) {
+        window.electronAPI.dupListPairs(1).then(function (res) {
+          if (res && res.stats) setPairCount(res.stats.total);
+        }).catch(function () {});
+      }
+
+      // Auto-scan completion (fired after import+embed or manual embed-all)
+      if (window.electronAPI.onDupAutoScanComplete) {
+        window.electronAPI.onDupAutoScanComplete(function (stats) {
+          if (!stats) return;
+          // Refresh total from DB (auto-scan appends, doesn't clear)
+          window.electronAPI.dupListPairs(1).then(function (res) {
+            if (res && res.stats) setPairCount(res.stats.total);
+          });
+          if (progressText) {
+            progressText.textContent = 'auto-scan (' + (stats.trigger || 'event') + ') · ' +
+              stats.scanned + ' new · ' + stats.pairsFound + ' new pair' + (stats.pairsFound === 1 ? '' : 's') +
+              ' · ' + ((stats.durationMs || 0) / 1000).toFixed(1) + 's';
+          }
+          if (stats.pairsFound > 0 && typeof showToast === 'function') {
+            showToast(stats.pairsFound + ' new duplicate pair' + (stats.pairsFound === 1 ? '' : 's') + ' detected', 'info');
+          }
+        });
+      }
+    })();
+
+    // Generate Embeddings button (sidebar footer)
+    var embedBtn = document.getElementById('embed-all-btn');
+    if (embedBtn) {
+      embedBtn.addEventListener('click', function () {
+        if (!window.electronAPI || !window.electronAPI.historianEmbedAll) return;
+        embedBtn.classList.add('processing');
+        embedBtn.disabled = true;
+        showToast('Generating embeddings...', 'info');
+        window.electronAPI.historianEmbedAll().then(function (result) {
+          embedBtn.classList.remove('processing');
+          embedBtn.disabled = false;
+          if (result && !result.error) {
+            showToast('Embeddings complete: ' + (result.embedded || 0) + ' processed', 'success');
+          } else {
+            showToast('Embedding failed: ' + (result && result.error || 'Unknown'), 'error');
+          }
+        });
+      });
+    }
+
     // Source filter
     if (dom.sourceFilter) {
       dom.sourceFilter.addEventListener('change', function () {
         state.sourceFilter = dom.sourceFilter.value;
+        refreshList();
+      });
+    }
+
+    // ───────── Corpus Hygiene Pipeline panel ─────────
+    (function bindPipelineUI() {
+      var stageList = document.getElementById('pipeline-stage-list');
+      var refreshBtn = document.getElementById('pipeline-refresh-btn');
+      var progressText = document.getElementById('pipeline-progress-text');
+      var clusterSummary = document.getElementById('cluster-summary');
+      var clusterList = document.getElementById('cluster-list');
+      var clusterBtn = document.getElementById('cluster-rebuild-btn');
+      if (!stageList || !window.electronAPI) return;
+
+      var STAGE_LABELS = {
+        junk: 'Junk + Eval classify',
+        retitle: 'Auto-retitle + metadata',
+        quality: 'Quality score',
+        cluster: 'Topic clusters',
+        thread: 'Thread chains',
+      };
+
+      async function renderStatus() {
+        var status = await window.electronAPI.pipelineStatus();
+        if (!status || status.error) {
+          stageList.textContent = 'error: ' + (status && status.error);
+          return;
+        }
+        var total = status.counts.total || 0;
+        var rows = '';
+        var order = ['junk','retitle','quality','cluster','thread'];
+        for (var i = 0; i < order.length; i++) {
+          var n = order[i];
+          var done = status.counts[n] || 0;
+          var pct = total > 0 ? Math.round((done / total) * 100) : 0;
+          var enabled = status.enabled[n] !== false;
+          rows += '<div style="display:flex; align-items:center; gap:6px; padding:3px 0">' +
+            '<input type="checkbox" data-stage="'+n+'"'+(enabled?' checked':'')+' class="pipeline-stage-toggle" style="margin:0" />' +
+            '<span style="flex:1">'+ (STAGE_LABELS[n]||n) +'</span>' +
+            '<span style="color:var(--nn-text-secondary); font-variant-numeric:tabular-nums">'+done+' / '+total+' · '+pct+'%</span>' +
+            '<button class="pipeline-stage-run settings-btn" data-stage="'+n+'" style="font-size:10px; padding:2px 6px; margin-left:4px" title="Run this stage on pending convs">Run</button>' +
+            '</div>';
+        }
+        stageList.innerHTML = rows;
+      }
+
+      async function renderClusters() {
+        if (!clusterList || !window.electronAPI.pipelineGetClusters) return;
+        var res = await window.electronAPI.pipelineGetClusters();
+        if (!res || res.error || !res.snapshot) {
+          clusterSummary.textContent = 'no cluster snapshot yet — click Rebuild';
+          clusterList.innerHTML = '';
+          return;
+        }
+        var snap = res.snapshot;
+        clusterSummary.textContent = 'v' + snap.version + ' · ' + res.clusters.length + ' clusters · ' + snap.algorithm + ' · ' + (snap.created_at || '').slice(0,16).replace('T',' ');
+        var html = '';
+        for (var i = 0; i < res.clusters.length; i++) {
+          var c = res.clusters[i];
+          html += '<div style="display:flex; gap:6px; padding:2px 4px; border-bottom:1px solid var(--nn-border-subtle, #2a2a2a)">' +
+            '<span style="color:var(--nn-text-secondary); min-width:24px; text-align:right">'+c.count+'</span>' +
+            '<span>'+escapeHtmlLocal(c.label)+'</span>' +
+            '</div>';
+        }
+        clusterList.innerHTML = html;
+      }
+
+      function escapeHtmlLocal(s) {
+        return String(s||'').replace(/[&<>"']/g, function (c) { return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; });
+      }
+
+      refreshBtn && refreshBtn.addEventListener('click', function () { renderStatus(); renderClusters(); });
+
+      clusterBtn && clusterBtn.addEventListener('click', async function () {
+        if (!confirm('Rebuild topic clusters from embeddings? Takes 1-3 minutes.')) return;
+        clusterBtn.disabled = true; clusterBtn.textContent = 'Working…';
+        try {
+          var r = await window.electronAPI.pipelineRunCorpusStage('cluster', { eps: 0.03, minPts: 3, labelWithLLM: false });
+          if (r && r.error) { alert('error: ' + r.error); }
+          else if (typeof showToast === 'function') { showToast('Clusters rebuilt: ' + (r.clusterCount||0) + ' clusters, ' + (r.noiseCount||0) + ' noise', 'success'); }
+          renderClusters(); renderStatus();
+        } finally { clusterBtn.disabled = false; clusterBtn.textContent = 'Rebuild'; }
+      });
+
+      // Delegate stage toggle + run buttons
+      stageList.addEventListener('click', async function (e) {
+        var t = e.target;
+        if (t.classList && t.classList.contains('pipeline-stage-run')) {
+          var stage = t.getAttribute('data-stage');
+          t.disabled = true; t.textContent = '…';
+          var r = await window.electronAPI.pipelineRunStage(stage);
+          if (r && r.error) alert('error: ' + r.error);
+          renderStatus();
+          t.disabled = false; t.textContent = 'Run';
+        }
+      });
+      stageList.addEventListener('change', async function (e) {
+        var t = e.target;
+        if (t.classList && t.classList.contains('pipeline-stage-toggle')) {
+          var stage = t.getAttribute('data-stage');
+          await window.electronAPI.pipelineSetStageEnabled(stage, t.checked);
+        }
+      });
+
+      // Progress subscription
+      if (window.electronAPI.onPipelineProgress) {
+        window.electronAPI.onPipelineProgress(function (p) {
+          if (!p || !progressText) return;
+          if (p.phase === 'stage_start') {
+            progressText.textContent = 'running ' + (p.stage || '') + (p.total ? ' (' + p.total + ' items)' : '') + '…';
+          } else if (p.phase === 'scanning') {
+            progressText.textContent = (p.stage||'') + ': ' + p.current + ' / ' + p.total;
+          } else if (p.phase === 'done' || p.phase === 'stage_done') {
+            progressText.textContent = 'done ' + (p.stage||'') + (p.processed ? ' — '+p.processed+' processed' : '');
+            renderStatus();
+          }
+        });
+      }
+
+      renderStatus();
+      renderClusters();
+    })();
+
+    // Junk + Eval filter toggles
+    var filterHideJunk = document.getElementById('filter-hide-junk');
+    if (filterHideJunk) {
+      filterHideJunk.addEventListener('change', function () {
+        state.hideJunk = filterHideJunk.checked;
+        refreshList();
+      });
+    }
+    var filterHideEval = document.getElementById('filter-hide-eval');
+    if (filterHideEval) {
+      filterHideEval.addEventListener('change', function () {
+        state.hideEval = filterHideEval.checked;
         refreshList();
       });
     }
@@ -2075,6 +2764,56 @@
           });
         }
 
+        // Save API keys
+        if (target.id === 'save-api-keys' && window.electronAPI && window.electronAPI.apiKeysSave) {
+          var zaiVal = (document.getElementById('apikey-zai') || {}).value || '';
+          var minimaxVal = (document.getElementById('apikey-minimax') || {}).value || '';
+          var saveStatusEl = document.getElementById('apikey-save-status');
+
+          target.disabled = true;
+          if (saveStatusEl) { saveStatusEl.textContent = 'Saving...'; saveStatusEl.className = 'provider-status status-testing'; }
+
+          window.electronAPI.apiKeysSave({ zai: zaiVal.trim(), minimax: minimaxVal.trim() }).then(function (result) {
+            target.disabled = false;
+            if (result && result.ok) {
+              if (saveStatusEl) { saveStatusEl.textContent = 'Saved'; saveStatusEl.className = 'provider-status status-ok'; }
+              showToast('API keys saved', 'success');
+              // Refresh auth status display
+              var authSourceEl = document.getElementById('provider-auth-source');
+              if (authSourceEl && window.electronAPI.aiGetStatus) {
+                window.electronAPI.aiGetStatus().then(function (status) {
+                  var provSelect = document.getElementById('ai-provider-select');
+                  var prov = provSelect ? provSelect.value : 'minimax';
+                  var cur = status[prov];
+                  if (cur && cur.configured) {
+                    authSourceEl.textContent = cur.authSource || 'Configured';
+                    authSourceEl.className = 'provider-status status-ok';
+                  } else {
+                    authSourceEl.textContent = 'Not configured';
+                    authSourceEl.className = 'provider-status status-error';
+                  }
+                });
+              }
+            } else {
+              if (saveStatusEl) { saveStatusEl.textContent = 'Failed'; saveStatusEl.className = 'provider-status status-error'; }
+              showToast('Failed to save: ' + (result && result.error || 'Unknown'), 'error');
+            }
+          }).catch(function () {
+            target.disabled = false;
+            if (saveStatusEl) { saveStatusEl.textContent = 'Error'; saveStatusEl.className = 'provider-status status-error'; }
+          });
+        }
+
+        // Toggle API key visibility
+        if (target.closest && target.closest('.apikey-toggle')) {
+          var toggleBtn = target.closest('.apikey-toggle');
+          var targetId = toggleBtn.getAttribute('data-target');
+          var inp = document.getElementById(targetId);
+          if (inp) {
+            inp.type = inp.type === 'password' ? 'text' : 'password';
+          }
+        }
+
         // Reprocess all (analytics pipeline)
         if (target.id === 'reprocess-all-btn') {
           target.disabled = true;
@@ -2083,7 +2822,7 @@
           if (window.electronAPI && window.electronAPI.analyticsReprocessAll) {
             window.electronAPI.analyticsReprocessAll().then(function (result) {
               target.disabled = false;
-              target.textContent = 'Reprocess All Conversations';
+              target.textContent = 'Refresh Analysis';
               if (result && result.ok) {
                 showToast('Analysis complete', 'success');
                 if (dom.reprocessStatus) { dom.reprocessStatus.textContent = 'Done'; dom.reprocessStatus.className = 'provider-status status-ok'; }
@@ -2221,6 +2960,7 @@
         window.electronAPI.historianClearSession().then(function () {
           state.historianMessages = [];
           if (dom.historianMessages) dom.historianMessages.innerHTML = '';
+          if (dom.historianView) dom.historianView.classList.remove('chat-active');
         }).catch(function () {
           showToast('Failed to clear historian session', 'error');
         });
@@ -2337,19 +3077,171 @@
     // Drag and drop
     setupDragAndDrop();
 
+    // Unified view switcher — hides everything, shows target view
+    function switchView(viewName) {
+      var navItems = document.querySelectorAll('.sidebar-nav-item');
+      navItems.forEach(function (item) { item.classList.remove('active'); });
+      var activeNav = document.querySelector('.sidebar-nav-item[data-view="' + viewName + '"]');
+      if (activeNav) activeNav.classList.add('active');
+      // Home nav mirrors insights (landing dashboard)
+      if (viewName === 'insights') {
+        var homeNav = document.querySelector('.sidebar-nav-item[data-view="home"]');
+        if (homeNav) homeNav.classList.add('active');
+      }
+
+      // Hide all views
+      if (dom.emptyState) dom.emptyState.classList.add('hidden');
+      if (dom.historianView) dom.historianView.classList.add('hidden');
+      if (dom.conversationView) dom.conversationView.classList.add('hidden');
+      if (dom.analyticsView) dom.analyticsView.classList.add('hidden');
+      if (dom.chatView) dom.chatView.classList.add('hidden');
+      if (dom.insightsView) dom.insightsView.classList.add('hidden');
+
+      // Show target
+      if (viewName === 'chat' && dom.chatView) {
+        dom.chatView.classList.remove('hidden');
+      } else if (viewName === 'insights' && dom.insightsView) {
+        dom.insightsView.classList.remove('hidden');
+        loadHistorianDashboard();
+        loadGoals();
+      } else if (viewName === 'analytics' && dom.analyticsView) {
+        dom.analyticsView.classList.remove('hidden');
+        loadAnalyticsView();
+      } else if (viewName === 'browse') {
+        // Browse: show conversation list area (empty state or selected conv)
+        if (state.currentConversation) {
+          dom.conversationView.classList.remove('hidden');
+        } else {
+          dom.emptyState.classList.remove('hidden');
+        }
+      }
+    }
+    state.switchView = switchView;
+
+    // Chat sessions sidebar
+    async function loadChatSessionsList() {
+      if (!window.electronAPI || !window.electronAPI.chatSessionsList) return;
+      try {
+        var sessions = await window.electronAPI.chatSessionsList();
+        if (!dom.chatSessionsList) return;
+        dom.chatSessionsList.innerHTML = '';
+        if (!sessions || sessions.length === 0) {
+          var empty = document.createElement('div');
+          empty.style.cssText = 'padding:20px;color:var(--nn-text-tertiary);font-size:11px;text-align:center;';
+          empty.textContent = 'No chats yet';
+          dom.chatSessionsList.appendChild(empty);
+          return;
+        }
+        for (var i = 0; i < sessions.length; i++) {
+          var s = sessions[i];
+          var item = document.createElement('div');
+          item.className = 'chat-session-item';
+          item.dataset.id = s.id;
+          if (s.id === state.currentChatSessionId) item.classList.add('active');
+
+          var title = document.createElement('div');
+          title.className = 'chat-session-title';
+          title.textContent = s.title || 'New Chat';
+          item.appendChild(title);
+
+          var meta = document.createElement('div');
+          meta.className = 'chat-session-meta';
+          var d = new Date(s.updated_at);
+          meta.innerHTML = '<span>' + d.toLocaleDateString() + '</span><span>' + (s.message_count || 0) + ' msgs</span>';
+          item.appendChild(meta);
+
+          var del = document.createElement('button');
+          del.className = 'chat-session-delete';
+          del.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M19 6.41L17.59 5L12 10.59L6.41 5L5 6.41L10.59 12L5 17.59L6.41 19L12 13.41L17.59 19L19 17.59L13.41 12L19 6.41Z"/></svg>';
+          del.title = 'Delete';
+          (function (sid) {
+            del.addEventListener('click', async function (e) {
+              e.stopPropagation();
+              if (!confirm('Delete this chat?')) return;
+              await window.electronAPI.chatSessionsDelete(sid);
+              if (state.currentChatSessionId === sid) {
+                state.currentChatSessionId = null;
+                state.historianMessages = [];
+                if (dom.historianMessages) dom.historianMessages.innerHTML = '';
+              }
+              loadChatSessionsList();
+            });
+          })(s.id);
+          item.appendChild(del);
+
+          (function (sid) {
+            item.addEventListener('click', async function () {
+              var result = await window.electronAPI.chatSessionsLoad(sid);
+              if (result && result.messages) {
+                state.currentChatSessionId = sid;
+                state.historianMessages = result.messages;
+                if (dom.historianMessages) dom.historianMessages.innerHTML = '';
+                for (var j = 0; j < result.messages.length; j++) {
+                  var m = result.messages[j];
+                  renderHistorianMessage(m.role, m.content, m.toolsUsed);
+                }
+                loadChatSessionsList();
+              }
+            });
+          })(s.id);
+
+          dom.chatSessionsList.appendChild(item);
+        }
+      } catch (err) { console.error('Failed to load chat sessions:', err); }
+    }
+    state.loadChatSessionsList = loadChatSessionsList;
+
+    // Collapse/expand right sidebar
+    if (dom.chatSessionsCollapse) {
+      dom.chatSessionsCollapse.addEventListener('click', function () {
+        if (dom.chatSessionsSidebar) dom.chatSessionsSidebar.classList.add('collapsed');
+        if (dom.chatSessionsExpand) dom.chatSessionsExpand.classList.remove('hidden');
+      });
+    }
+    if (dom.chatSessionsExpand) {
+      dom.chatSessionsExpand.addEventListener('click', function () {
+        if (dom.chatSessionsSidebar) dom.chatSessionsSidebar.classList.remove('collapsed');
+        if (dom.chatSessionsExpand) dom.chatSessionsExpand.classList.add('hidden');
+      });
+    }
+
+    // New chat button
+    if (dom.chatNewBtn) {
+      dom.chatNewBtn.addEventListener('click', async function () {
+        if (!window.electronAPI || !window.electronAPI.chatSessionsNew) return;
+        var s = await window.electronAPI.chatSessionsNew();
+        if (s && s.id) {
+          state.currentChatSessionId = s.id;
+          state.historianMessages = [];
+          if (dom.historianMessages) dom.historianMessages.innerHTML = '';
+          loadChatSessionsList();
+        }
+      });
+    }
+
+    // Chat nav button
+    if (dom.navChatBtn) {
+      dom.navChatBtn.addEventListener('click', function () {
+        switchView('chat');
+        loadChatSessionsList();
+      });
+    }
+    // Insights nav button
+    if (dom.navInsightsBtn) {
+      dom.navInsightsBtn.addEventListener('click', function () { switchView('insights'); });
+    }
+    // Home nav button — same destination as Insights (the landing dashboard)
+    var navHomeBtn = document.getElementById('nav-home-btn');
+    if (navHomeBtn) {
+      navHomeBtn.addEventListener('click', function () { switchView('insights'); });
+    }
+    // Browse nav button
+    if (dom.navBrowseBtn) {
+      dom.navBrowseBtn.addEventListener('click', function () { switchView('browse'); });
+    }
     // Analytics nav button
     if (dom.navAnalyticsBtn) {
-      dom.navAnalyticsBtn.addEventListener('click', function () {
-        var navItems = document.querySelectorAll('.sidebar-nav-item');
-        navItems.forEach(function (item) { item.classList.remove('active'); });
-        dom.navAnalyticsBtn.classList.add('active');
-
-        dom.emptyState.classList.add('hidden');
-        if (dom.historianView) dom.historianView.classList.add('hidden');
-        dom.conversationView.classList.add('hidden');
-        if (dom.analyticsView) dom.analyticsView.classList.remove('hidden');
-        loadAnalyticsView();
-      });
+      dom.navAnalyticsBtn.addEventListener('click', function () { switchView('analytics'); });
     }
 
     // Analytics refresh button
@@ -2498,23 +3390,23 @@
     try {
       var stats = await window.electronAPI.dbGetStats();
       if (stats && stats.conversationCount > 0) {
-        dom.emptyState.classList.add('hidden');
-        if (dom.historianView) dom.historianView.classList.remove('hidden');
         await refreshList();
         await updateStatsBar();
         await updateSourceFilterDropdown();
-        // Load historian dashboard and restore prior session
-        loadHistorianDashboard();
         loadGoals();
         restoreHistorianSession();
+        // Default landing page: Insights
+        if (state.switchView) state.switchView('insights');
       } else {
-        dom.emptyState.classList.remove('hidden');
+        // No data yet — show empty/import view
+        if (dom.emptyState) dom.emptyState.classList.remove('hidden');
         if (dom.historianView) dom.historianView.classList.add('hidden');
+        if (dom.chatView) dom.chatView.classList.add('hidden');
+        if (dom.insightsView) dom.insightsView.classList.add('hidden');
       }
     } catch (err) {
       console.error('Failed to load initial data:', err);
-      dom.emptyState.classList.remove('hidden');
-      if (dom.historianView) dom.historianView.classList.add('hidden');
+      if (dom.emptyState) dom.emptyState.classList.remove('hidden');
     }
 
     if (dom.conversationView) {

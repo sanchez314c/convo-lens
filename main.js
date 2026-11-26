@@ -3,6 +3,23 @@ const path = require('path');
 const fs = require('fs');
 const fsp = fs.promises;
 
+// Load .env from project root (fallback for non-terminal launches)
+const envPath = path.join(__dirname, '.env');
+if (fs.existsSync(envPath)) {
+  const envContent = fs.readFileSync(envPath, 'utf-8');
+  for (const line of envContent.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    const val = trimmed.slice(eqIdx + 1).trim();
+    if (!process.env[key]) {
+      process.env[key] = val;
+    }
+  }
+}
+
 // Linux Electron sandbox fix
 app.commandLine.appendSwitch('no-sandbox');
 app.commandLine.appendSwitch('disable-setuid-sandbox');
@@ -29,8 +46,18 @@ let tray = null;
 
 app.isQuitting = false;
 
-const SUPPORTED_EXTENSIONS = new Set(['.json', '.txt', '.md', '.pdf']);
+const SUPPORTED_EXTENSIONS = new Set(['.json', '.jsonl', '.txt', '.md', '.pdf']);
 const MAX_FILE_SIZE = 200 * 1024 * 1024; // 200MB
+
+// Files that are never conversation data — skip during directory walks
+const SKIP_FILENAMES = new Set([
+  'claude.md', 'claude_cortant.md', 'commands.md', 'flags.md', 'mcp.md',
+  'modes.md', 'orchestrator.md', 'personas.md', 'principles.md', 'rules.md',
+  'readme.md', 'license.md', 'changelog.md', 'contributing.md',
+  'package.json', 'package-lock.json', 'tsconfig.json', 'bun.lock',
+  '.ds_store', 'mcp.json', '.superclaude-metadata.json',
+  'implement.md', 'todo.md', 'implement-improve.md',
+]);
 
 // ─── Late-loaded modules (after app ready) ────────────────────────────
 
@@ -49,14 +76,28 @@ function loadModules() {
   SkillExtractor = require('./lib/skills');
   AchievementDetector = require('./lib/achievements');
   DeviceDetector = require('./lib/device');
+  PostImportPipeline = require('./lib/post_import_pipeline');
+  junkClassifyStage = require('./lib/stages/junk_classify');
+  retitleStage = require('./lib/stages/retitle_summarize');
+  qualityStage = require('./lib/stages/quality_score');
+  topicClustersStage = require('./lib/corpus_stages/topic_clusters');
+  threadChainsStage = require('./lib/corpus_stages/thread_chains');
 }
+
+let PostImportPipeline = null;
+let junkClassifyStage = null;
+let retitleStage = null;
+let qualityStage = null;
+let topicClustersStage = null;
+let threadChainsStage = null;
+let postImportPipeline = null;
 
 // ─── Window ───────────────────────────────────────────────────────────
 
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1400,
-    height: 900,
+    height: 1473,
     frame: false,
     transparent: true,
     hasShadow: false,
@@ -64,7 +105,8 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      backgroundThrottling: false
     }
   });
 
@@ -164,6 +206,7 @@ function getFileType(filePath) {
   const ext = path.extname(filePath).toLowerCase();
   switch (ext) {
     case '.json': return 'json';
+    case '.jsonl': return 'jsonl';
     case '.txt': return 'text';
     case '.md': return 'markdown';
     case '.pdf': return 'pdf';
@@ -199,6 +242,14 @@ async function processFile(filePath) {
     if (type === 'json') {
       const raw = await fsp.readFile(filePath, 'utf-8');
       result.content = JSON.parse(raw);
+    } else if (type === 'jsonl') {
+      const raw = await fsp.readFile(filePath, 'utf-8');
+      const lines = raw.split('\n').filter(l => l.trim());
+      const parsed = [];
+      for (const line of lines) {
+        try { parsed.push(JSON.parse(line)); } catch (_) {}
+      }
+      result.content = parsed;
     } else if (type === 'text' || type === 'markdown') {
       result.content = await fsp.readFile(filePath, 'utf-8');
     } else if (type === 'pdf') {
@@ -216,6 +267,9 @@ async function processFile(filePath) {
 
 // ─── Recursive Directory Walk ─────────────────────────────────────────
 
+// For directory scans, only pick up structured chat data formats
+const DIRECTORY_SCAN_EXTENSIONS = new Set(['.json', '.jsonl']);
+
 async function walkDirectory(dirPath) {
   const files = [];
 
@@ -230,11 +284,16 @@ async function walkDirectory(dirPath) {
     for (const entry of entries) {
       const fullPath = path.join(currentPath, entry.name);
       if (entry.isDirectory()) {
-        if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+        const dirName = entry.name.toLowerCase();
+        if (entry.name.startsWith('.') || dirName === 'node_modules' ||
+            dirName === 'cache' || dirName === 'logs' || dirName === 'hooks' ||
+            dirName === 'commands' || dirName === 'ide' || dirName === 'backups' ||
+            dirName === 'downloads' || dirName === 'debug') continue;
         await walk(fullPath);
       } else if (entry.isFile()) {
         const ext = path.extname(entry.name).toLowerCase();
-        if (SUPPORTED_EXTENSIONS.has(ext)) {
+        if (SKIP_FILENAMES.has(entry.name.toLowerCase())) continue;
+        if (DIRECTORY_SCAN_EXTENSIONS.has(ext)) {
           files.push(fullPath);
         }
       }
@@ -284,6 +343,46 @@ async function importFilesToDB(filePaths) {
       continue;
     }
 
+    // Step 1.5: Skip files that are clearly not conversation data
+    const content = fileResult.content;
+    if (content === null || content === undefined) {
+      console.log('[Import] Skipping empty file:', fileName);
+      continue;
+    }
+    // Empty arrays (todo files, etc.)
+    if (Array.isArray(content) && content.length === 0) {
+      console.log('[Import] Skipping empty array:', fileName);
+      continue;
+    }
+    // Skip files that are clearly not conversations based on first item type
+    const NON_CHAT_TYPES = new Set(['summary', 'debug', 'queue-operation']);
+    if (Array.isArray(content) && content.length > 0) {
+      const firstType = content[0] && content[0].type;
+      // If first item is a non-chat type, check if ANY item has user/assistant messages
+      if (NON_CHAT_TYPES.has(firstType)) {
+        const hasMessages = content.some(item =>
+          item && item.type === 'user' || item.type === 'assistant'
+        );
+        if (!hasMessages) {
+          console.log('[Import] Skipping non-conversation file (' + firstType + '):', fileName);
+          continue;
+        }
+      }
+      // Pure file-history-snapshot files with no messages
+      if (firstType === 'file-history-snapshot' && content.length <= 2) {
+        console.log('[Import] Skipping snapshot stub:', fileName);
+        continue;
+      }
+    }
+    // Config objects (have darkMode, mcpServers, etc. — not conversations)
+    if (content && typeof content === 'object' && !Array.isArray(content) && (
+      content.darkMode !== undefined || content.mcpServers !== undefined ||
+      content.scale !== undefined || content.locale !== undefined
+    )) {
+      console.log('[Import] Skipping config file:', fileName);
+      continue;
+    }
+
     // Step 2: Detect known formats first, fall back to AI agent
     let conversations = [];
     try {
@@ -307,7 +406,7 @@ async function importFilesToDB(filePaths) {
     } catch (err) {
       errors++;
       errorDetails.push(fileName + ': ' + err.message);
-      console.error('[Import] extraction failed for', fileName, ':', err.message);
+      console.error('[Import] extraction failed for', fileName, ':', err.message, err.stack ? err.stack.split('\n').slice(0,3).join(' | ') : '');
       continue;
     }
 
@@ -342,54 +441,100 @@ async function importFilesToDB(filePaths) {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('embedding-complete', stats);
       }
+      // Step 5b: Auto-scan for near-duplicates — two-stage pipeline:
+      // (1) centroid cosine-sim at 0.95 surfaces candidates,
+      // (2) Jaccard text-overlap at 0.8 drops eval-repeat noise.
+      const sendDupProgress = (p) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('dup-scan-progress', p);
+        }
+      };
+      return embeddingsPipeline.findDuplicatesForConversations(newConvIds, {
+        threshold: 0.95,
+        onProgress: (p) => sendDupProgress({ ...p, stage: 'centroid' }),
+      }).then(async dupStats => {
+        const validateStats = await embeddingsPipeline.validatePairsByTextOverlap({
+          minJaccard: 0.8,
+          onProgress: (p) => sendDupProgress({ ...p, stage: 'validate' }),
+        });
+        const combined = {
+          trigger: 'import',
+          candidates: dupStats.pairsFound,
+          kept: validateStats.kept,
+          dropped: validateStats.dropped,
+          durationMs: (dupStats.durationMs || 0) + (validateStats.durationMs || 0),
+        };
+        console.log('[Import] Dup auto-scan:', combined.candidates, 'candidates,', combined.kept, 'kept,', combined.dropped, 'dropped,', combined.durationMs, 'ms');
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('dup-auto-scan-complete', combined);
+        }
+        // Step 5c: Run Tier 1 corpus-hygiene pipeline (junk classify, retitle, etc.) on the new convs
+        if (postImportPipeline && !postImportPipeline.isRunning()) {
+          postImportPipeline.runForConversations(newConvIds).then(result => {
+            console.log('[Import] Post-import pipeline:', JSON.stringify(result.totals));
+          }).catch(err => {
+            console.error('[Import] Post-import pipeline error:', err.message);
+          });
+        }
+      }).catch(err => {
+        console.error('[Import] Dup auto-scan error:', err.message);
+      });
     }).catch(err => {
       console.error('[Import] Embedding error:', err.message);
     });
   }
 
   // Step 6: Run insight engine on newly imported conversations (background)
-  if (newConvIds.length > 0 && insightEngine && !insightEngine.isProcessing()) {
+  // Skip auto-insights for large imports (>100) to avoid flooding the feed
+  if (newConvIds.length > 0 && newConvIds.length <= 100 && insightEngine && !insightEngine.isProcessing()) {
     insightEngine.runPostImport(newConvIds).then(result => {
       console.log('[Import] Insight scan:', JSON.stringify(result));
     }).catch(err => {
       console.error('[Import] Insight error:', err.message);
     });
+  } else if (newConvIds.length > 100) {
+    console.log('[Import] Skipping auto-insights for large import (' + newConvIds.length + ' conversations). Run manually from Settings.');
   }
 
-  // Step 7: Sentiment analysis
-  if (newConvIds.length > 0 && sentimentAnalyzer && !sentimentAnalyzer.isProcessing()) {
-    sentimentAnalyzer.runPostImport(newConvIds).then(result => {
-      console.log('[Import] Sentiment analysis:', JSON.stringify(result));
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('analysis-complete', { type: 'sentiment', ...result });
-      }
-    }).catch(err => {
-      console.error('[Import] Sentiment error:', err.message);
-    });
-  }
+  // Steps 7-9: Post-import analysis — skip for large imports to avoid freezing
+  if (newConvIds.length > 0 && newConvIds.length <= 100) {
+    // Step 7: Sentiment analysis
+    if (sentimentAnalyzer && !sentimentAnalyzer.isProcessing()) {
+      sentimentAnalyzer.runPostImport(newConvIds).then(result => {
+        console.log('[Import] Sentiment analysis:', JSON.stringify(result));
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('analysis-complete', { type: 'sentiment', ...result });
+        }
+      }).catch(err => {
+        console.error('[Import] Sentiment error:', err.message);
+      });
+    }
 
-  // Step 8: Skill extraction
-  if (newConvIds.length > 0 && skillExtractor && !skillExtractor.isProcessing()) {
-    skillExtractor.runPostImport(newConvIds).then(result => {
-      console.log('[Import] Skill extraction:', JSON.stringify(result));
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('analysis-complete', { type: 'skills', ...result });
-      }
-    }).catch(err => {
-      console.error('[Import] Skills error:', err.message);
-    });
-  }
+    // Step 8: Skill extraction
+    if (skillExtractor && !skillExtractor.isProcessing()) {
+      skillExtractor.runPostImport(newConvIds).then(result => {
+        console.log('[Import] Skill extraction:', JSON.stringify(result));
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('analysis-complete', { type: 'skills', ...result });
+        }
+      }).catch(err => {
+        console.error('[Import] Skills error:', err.message);
+      });
+    }
 
-  // Step 9: Achievement detection
-  if (newConvIds.length > 0 && achievementDetector && !achievementDetector.isProcessing()) {
-    achievementDetector.runPostImport(newConvIds).then(result => {
-      console.log('[Import] Achievement detection:', JSON.stringify(result));
+    // Step 9: Achievement detection
+    if (achievementDetector && !achievementDetector.isProcessing()) {
+      achievementDetector.runPostImport(newConvIds).then(result => {
+        console.log('[Import] Achievement detection:', JSON.stringify(result));
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('analysis-complete', { type: 'achievements', ...result });
       }
     }).catch(err => {
       console.error('[Import] Achievements error:', err.message);
     });
+    }
+  } else if (newConvIds.length > 100) {
+    console.log('[Import] Skipping post-import analysis for large batch (' + newConvIds.length + '). Use Settings > Reprocess All.');
   }
 
   // Clear mapping cache after batch
@@ -418,8 +563,8 @@ async function handleImportFiles() {
     title: 'Import Conversation Files',
     properties: ['openFile', 'multiSelections'],
     filters: [
-      { name: 'Supported Files', extensions: ['json', 'txt', 'md', 'pdf'] },
-      { name: 'JSON Files', extensions: ['json'] },
+      { name: 'Supported Files', extensions: ['json', 'jsonl', 'txt', 'md', 'pdf'] },
+      { name: 'JSON Files', extensions: ['json', 'jsonl'] },
       { name: 'Text Files', extensions: ['txt', 'md'] },
       { name: 'PDF Files', extensions: ['pdf'] },
       { name: 'All Files', extensions: ['*'] }
@@ -560,7 +705,34 @@ ipcMain.handle('import-dropped-paths', async (_event, paths) => {
     return { inserted: 0, duplicates: 0, errors: 0, total: 0 };
   }
   try {
-    const result = await importFilesToDB(paths);
+    // Separate files from directories, walk directories to find importable files
+    const filePaths = [];
+    for (const p of paths) {
+      try {
+        const stat = await fsp.stat(p);
+        if (stat.isDirectory()) {
+          const found = await walkDirectory(p);
+          filePaths.push(...found);
+        } else if (stat.isFile()) {
+          const ext = path.extname(p).toLowerCase();
+          if (SUPPORTED_EXTENSIONS.has(ext)) {
+            filePaths.push(p);
+          }
+        }
+      } catch (_) {
+        // Skip inaccessible paths
+      }
+    }
+
+    if (filePaths.length === 0) {
+      const result = { inserted: 0, duplicates: 0, errors: 0, total: 0 };
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('files-imported', result);
+      }
+      return result;
+    }
+
+    const result = await importFilesToDB(filePaths);
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('files-imported', result);
     }
@@ -662,6 +834,211 @@ ipcMain.handle('db-get-all-analysis', async (_event, convId) => {
   }
 });
 
+ipcMain.handle('dup-scan-embeddings', async (_event, opts) => {
+  if (!embeddingsPipeline) return { error: 'embeddings pipeline not initialized' };
+  // Two-stage pipeline: (1) centroid cosine-sim produces candidate pairs,
+  // (2) Jaccard text-overlap validator filters false positives (eval repeats
+  // with identical prompts but different answers). User sees final count.
+  const minJaccard = (opts && typeof opts.minJaccard === 'number') ? opts.minJaccard : 0.8;
+  const centroidThreshold = 0.95; // broad candidate filter; Jaccard is the real gate
+  const sendProgress = (p) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('dup-scan-progress', p);
+    }
+  };
+
+  try {
+    // Stage 1: centroid candidates (wipes prior rows, finds semantic neighbors)
+    const centroidStats = await embeddingsPipeline.findDuplicatesByCentroid({
+      threshold: centroidThreshold,
+      clearExisting: true,
+      onProgress: (p) => sendProgress({ ...p, stage: 'centroid' }),
+    });
+
+    // Stage 2: Jaccard text-overlap validator (drops eval-repeat noise)
+    const validateStats = await embeddingsPipeline.validatePairsByTextOverlap({
+      minJaccard,
+      onProgress: (p) => sendProgress({ ...p, stage: 'validate' }),
+    });
+
+    const combined = {
+      candidates: centroidStats.pairsFound,
+      kept: validateStats.kept,
+      dropped: validateStats.dropped,
+      centroidThreshold,
+      minJaccard,
+      durationMs: (centroidStats.durationMs || 0) + (validateStats.durationMs || 0),
+    };
+    sendProgress({ phase: 'done', stage: 'validate', kept: combined.kept, dropped: combined.dropped, durationMs: combined.durationMs });
+    return combined;
+  } catch (err) {
+    console.error('[DupScan] error:', err);
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('dup-list-pairs', async (_event, limit) => {
+  try {
+    return {
+      stats: db.getDuplicatePairStats(),
+      pairs: db.getAllDuplicatePairsWithTitles(limit || 500),
+    };
+  } catch (err) {
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('dup-delete-pair', async (_event, pairId) => {
+  try {
+    const removed = db.deleteDuplicatePair(pairId);
+    return { removed };
+  } catch (err) {
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('dup-validate-text', async (_event, opts) => {
+  if (!embeddingsPipeline) return { error: 'embeddings pipeline not initialized' };
+  const minJaccard = (opts && typeof opts.minJaccard === 'number') ? opts.minJaccard : 0.8;
+  try {
+    const stats = await embeddingsPipeline.validatePairsByTextOverlap({
+      minJaccard,
+      onProgress: (p) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('dup-scan-progress', p);
+        }
+      },
+    });
+    return stats;
+  } catch (err) {
+    console.error('[DupValidate] error:', err);
+    return { error: err.message };
+  }
+});
+
+// ─── Pipeline IPC handlers (corpus hygiene) ────────────────────────────
+
+ipcMain.handle('pipeline-status', async () => {
+  try {
+    const counts = db.getPipelineStateCounts();
+    const stages = postImportPipeline ? postImportPipeline.getRegisteredStages() : [];
+    const enabledMap = {};
+    for (const s of stages) {
+      const row = db._db.prepare(`SELECT value FROM app_config WHERE key = ?`).get(`pipeline.${s.name}.enabled`);
+      enabledMap[s.name] = !(row && row.value === 'false');
+    }
+    const running = postImportPipeline ? postImportPipeline.isRunning() : false;
+    return { counts, stages, enabled: enabledMap, running };
+  } catch (err) {
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('pipeline-backfill', async (_event, opts) => {
+  if (!postImportPipeline) return { error: 'pipeline not initialized' };
+  try {
+    const result = await postImportPipeline.backfillAll(opts || {});
+    return result;
+  } catch (err) {
+    console.error('[Pipeline backfill] error:', err);
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('pipeline-set-stage-enabled', async (_event, stageName, enabled) => {
+  try {
+    const now = new Date().toISOString();
+    db._db.prepare(`INSERT OR REPLACE INTO app_config (key, value, updated_at) VALUES (?, ?, ?)`)
+      .run(`pipeline.${stageName}.enabled`, enabled ? 'true' : 'false', now);
+    return { ok: true };
+  } catch (err) {
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('pipeline-run-corpus-stage', async (_event, stageName, opts) => {
+  if (!postImportPipeline) return { error: 'pipeline not initialized' };
+  try {
+    return await postImportPipeline.runCorpusStage(stageName, opts || {});
+  } catch (err) {
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('pipeline-get-clusters', async () => {
+  try {
+    const snap = db._db.prepare(`SELECT * FROM cluster_snapshots ORDER BY version DESC LIMIT 1`).get();
+    if (!snap) return { snapshot: null, clusters: [] };
+    const labels = JSON.parse(snap.labels || '{}');
+    const members = db._db.prepare(`
+      SELECT cluster_id, COUNT(*) AS n FROM conversations
+      WHERE cluster_version = ? AND cluster_id IS NOT NULL
+      GROUP BY cluster_id ORDER BY n DESC
+    `).all(snap.version);
+    const clusters = members.map(m => ({
+      cluster_id: m.cluster_id,
+      label: labels[m.cluster_id] || `cluster-${m.cluster_id}`,
+      count: m.n,
+    }));
+    return { snapshot: snap, clusters };
+  } catch (err) {
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('pipeline-run-stage', async (_event, stageName) => {
+  if (!postImportPipeline) return { error: 'pipeline not initialized' };
+  try {
+    // Run against pending conv ids for the named stage only
+    const pending = db.getPipelinePendingIds(stageName, 100000);
+    if (pending.length === 0) return { processed: 0, note: 'nothing pending' };
+    // Find just that stage
+    const stage = postImportPipeline._stages.find(s => s.name === stageName);
+    if (!stage) return { error: 'unknown stage' };
+    const r = await stage.run({
+      db,
+      conversationIds: pending,
+      onProgress: (p) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('pipeline-progress', { ...p, stage: stageName });
+        }
+      },
+    });
+    return r;
+  } catch (err) {
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('dup-keep-longer', async () => {
+  try {
+    const stats = db.bulkKeepLonger();
+    return stats;
+  } catch (err) {
+    console.error('[KeepLonger] error:', err);
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('dup-resolve-equal', async () => {
+  try {
+    const stats = db.bulkResolveEqualLength();
+    return stats;
+  } catch (err) {
+    console.error('[ResolveEqual] error:', err);
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('dup-clear-type', async (_event, matchType) => {
+  try {
+    const removed = db.clearDuplicatePairsByType(matchType || 'embedding_centroid');
+    return { removed };
+  } catch (err) {
+    return { error: err.message };
+  }
+});
+
 ipcMain.handle('db-get-duplicates', async (_event, convId) => {
   try {
     return db.getDuplicates(convId);
@@ -741,10 +1118,69 @@ ipcMain.handle('ai-set-enabled', async (_event, enabled) => {
 ipcMain.handle('historian-query', async (_event, query) => {
   try {
     if (!historian) return { error: 'Historian not initialized' };
+    // Auto-create a session if none is active
+    if (!historian._currentSessionId) {
+      const crypto = require('crypto');
+      const sessionId = crypto.randomUUID();
+      const title = query.slice(0, 60) + (query.length > 60 ? '...' : '');
+      db.createChatSession(sessionId, title);
+      historian.setActiveSession(sessionId, []);
+    }
     return await historian.query(query);
   } catch (err) {
     console.error('[Historian] Query error:', err);
-    return { error: err.message, content: 'Sorry, I encountered an error processing your query.' };
+    return { error: err.message, content: 'Error: ' + err.message };
+  }
+});
+
+ipcMain.handle('chat-sessions-list', async () => {
+  try {
+    return db.listChatSessions(100);
+  } catch (err) {
+    return [];
+  }
+});
+
+ipcMain.handle('chat-sessions-load', async (_event, sessionId) => {
+  try {
+    const messages = db.getChatSessionMessages(sessionId);
+    if (historian) historian.setActiveSession(sessionId, messages.map(m => ({ role: m.role, content: m.content })));
+    return { sessionId, messages };
+  } catch (err) {
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('chat-sessions-new', async () => {
+  try {
+    const crypto = require('crypto');
+    const sessionId = crypto.randomUUID();
+    const session = db.createChatSession(sessionId, 'New Chat');
+    if (historian) historian.setActiveSession(sessionId, []);
+    return session;
+  } catch (err) {
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('chat-sessions-delete', async (_event, sessionId) => {
+  try {
+    db.deleteChatSession(sessionId);
+    if (historian && historian._currentSessionId === sessionId) {
+      historian.setActiveSession(null, []);
+    }
+    return { ok: true };
+  } catch (err) {
+    return { error: err.message };
+  }
+});
+
+ipcMain.handle('chat-sessions-rename', async (_event, sessionId, title) => {
+  try {
+    db.updateChatSessionTitle(sessionId, title);
+    return { ok: true };
+  } catch (err) {
+    return { error: err.message };
   }
 });
 
@@ -805,7 +1241,43 @@ ipcMain.handle('historian-embed-all', async () => {
   try {
     if (!embeddingsPipeline) return { error: 'Not initialized' };
     if (embeddingsPipeline.isProcessing()) return { error: 'Already processing' };
+    // Capture which convs were un-embedded BEFORE the run so we can auto-scan just those
+    const preIds = Array.from(db.getEmbeddedConversationIds());
     const result = await embeddingsPipeline.embedAll();
+    const postIds = Array.from(db.getEmbeddedConversationIds());
+    const preSet = new Set(preIds);
+    const newlyEmbedded = postIds.filter(id => !preSet.has(id));
+
+    if (newlyEmbedded.length > 0) {
+      const sendDupProgress = (p) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('dup-scan-progress', p);
+        }
+      };
+      embeddingsPipeline.findDuplicatesForConversations(newlyEmbedded, {
+        threshold: 0.95,
+        onProgress: (p) => sendDupProgress({ ...p, stage: 'centroid' }),
+      }).then(async dupStats => {
+        const validateStats = await embeddingsPipeline.validatePairsByTextOverlap({
+          minJaccard: 0.8,
+          onProgress: (p) => sendDupProgress({ ...p, stage: 'validate' }),
+        });
+        const combined = {
+          trigger: 'embed-all',
+          candidates: dupStats.pairsFound,
+          kept: validateStats.kept,
+          dropped: validateStats.dropped,
+          durationMs: (dupStats.durationMs || 0) + (validateStats.durationMs || 0),
+        };
+        console.log('[EmbedAll] Dup auto-scan:', combined.candidates, 'candidates,', combined.kept, 'kept,', combined.dropped, 'dropped,', combined.durationMs, 'ms');
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('dup-auto-scan-complete', combined);
+        }
+      }).catch(err => {
+        console.error('[EmbedAll] Dup auto-scan error:', err.message);
+      });
+    }
+
     return result;
   } catch (err) {
     return { error: err.message };
@@ -952,6 +1424,33 @@ ipcMain.handle('tray-set-enabled', async (_event, enabled) => {
   }
 });
 
+// ─── IPC: API Key Management ─────────────────────────────────────────
+
+ipcMain.handle('api-keys-get', async () => {
+  return {
+    zai: process.env.ZAI_API_KEY || '',
+    minimax: process.env.MINIMAX_API_KEY || '',
+  };
+});
+
+ipcMain.handle('api-keys-save', async (_event, keys) => {
+  try {
+    const envFile = path.join(__dirname, '.env');
+    const lines = [];
+    if (keys.zai !== undefined) lines.push(`ZAI_API_KEY=${keys.zai}`);
+    if (keys.minimax !== undefined) lines.push(`MINIMAX_API_KEY=${keys.minimax}`);
+    fs.writeFileSync(envFile, lines.join('\n') + '\n', 'utf-8');
+
+    // Update process.env so current session picks them up immediately
+    if (keys.zai !== undefined) process.env.ZAI_API_KEY = keys.zai;
+    if (keys.minimax !== undefined) process.env.MINIMAX_API_KEY = keys.minimax;
+
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
 // ─── IPC: Import History ─────────────────────────────────────────────
 
 ipcMain.handle('imports-get-recent', async (_event, limit) => {
@@ -1070,6 +1569,152 @@ function setupAutoUpdater() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// HTTP API Server — exposes semantic search + DB queries for external apps
+// ---------------------------------------------------------------------------
+
+const http = require('http');
+const API_PORT = 18792;
+
+function startAPIServer() {
+  const server = http.createServer(async (req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(200);
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url, `http://localhost:${API_PORT}`);
+    const route = url.pathname;
+
+    try {
+      // GET /health
+      if (route === '/health') {
+        res.writeHead(200);
+        res.end(JSON.stringify({ ok: true, conversations: db ? db.getStats().conversationCount : 0 }));
+        return;
+      }
+
+      // POST /search — semantic vector search
+      if (route === '/search' && req.method === 'POST') {
+        const body = await readBody(req);
+        const { query, topK } = JSON.parse(body);
+        if (!query) {
+          res.writeHead(400);
+          res.end(JSON.stringify({ error: 'query required' }));
+          return;
+        }
+        if (!embeddingsPipeline) {
+          res.writeHead(503);
+          res.end(JSON.stringify({ error: 'embeddings not initialized' }));
+          return;
+        }
+        const results = await embeddingsPipeline.search(query, topK || 20);
+        res.writeHead(200);
+        res.end(JSON.stringify({ results }));
+        return;
+      }
+
+      // GET /conversations?limit=N&source=X&sort=newest
+      if (route === '/conversations' && req.method === 'GET') {
+        const limit = parseInt(url.searchParams.get('limit') || '50', 10);
+        const source = url.searchParams.get('source') || null;
+        const sort = url.searchParams.get('sort') || 'newest';
+        const convos = db.getConversationList({ limit, source, sort });
+        res.writeHead(200);
+        res.end(JSON.stringify({ conversations: convos, total: convos.length }));
+        return;
+      }
+
+      // GET /conversation/:id
+      if (route.startsWith('/conversation/') && req.method === 'GET') {
+        const id = route.split('/conversation/')[1];
+        const conv = db.getConversation(id);
+        if (!conv) {
+          res.writeHead(404);
+          res.end(JSON.stringify({ error: 'not found' }));
+          return;
+        }
+        res.writeHead(200);
+        res.end(JSON.stringify(conv));
+        return;
+      }
+
+      // GET /stats
+      if (route === '/stats') {
+        const stats = db.getStats();
+        const sources = db.getSources();
+        res.writeHead(200);
+        res.end(JSON.stringify({ ...stats, sources }));
+        return;
+      }
+
+      // POST /query — full text search
+      if (route === '/query' && req.method === 'POST') {
+        const body = await readBody(req);
+        const { query, limit } = JSON.parse(body);
+        if (!query) {
+          res.writeHead(400);
+          res.end(JSON.stringify({ error: 'query required' }));
+          return;
+        }
+        const results = db.search(query, { limit: limit || 20 });
+        res.writeHead(200);
+        res.end(JSON.stringify(results));
+        return;
+      }
+
+      // POST /embed — generate embedding for arbitrary text
+      if (route === '/embed' && req.method === 'POST') {
+        const body = await readBody(req);
+        const { text } = JSON.parse(body);
+        if (!text) {
+          res.writeHead(400);
+          res.end(JSON.stringify({ error: 'text required' }));
+          return;
+        }
+        if (!embeddingsPipeline) {
+          res.writeHead(503);
+          res.end(JSON.stringify({ error: 'embeddings not initialized' }));
+          return;
+        }
+        const vector = await embeddingsPipeline._embed(text, true);
+        res.writeHead(200);
+        res.end(JSON.stringify({ vector: vector ? Array.from(vector) : null, dim: vector ? vector.length : 0 }));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end(JSON.stringify({ error: 'not found' }));
+    } catch (err) {
+      res.writeHead(500);
+      res.end(JSON.stringify({ error: err.message }));
+    }
+  });
+
+  function readBody(req) {
+    return new Promise((resolve, reject) => {
+      let data = '';
+      req.on('data', chunk => { data += chunk; });
+      req.on('end', () => resolve(data));
+      req.on('error', reject);
+    });
+  }
+
+  server.listen(API_PORT, '127.0.0.1', () => {
+    console.log(`[API] ConvoLens API server listening on http://127.0.0.1:${API_PORT}`);
+  });
+
+  server.on('error', (err) => {
+    console.error('[API] Server failed to start:', err.message);
+  });
+}
+
 // ─── App Lifecycle ────────────────────────────────────────────────────
 
 app.whenReady().then(() => {
@@ -1102,6 +1747,22 @@ app.whenReady().then(() => {
       }
     },
   });
+
+  // Initialize post-import pipeline (corpus hygiene: junk classify, retitle, quality, etc.)
+  postImportPipeline = new PostImportPipeline({
+    db,
+    aiClient,
+    onProgress: (p) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('pipeline-progress', p);
+      }
+    },
+  });
+  postImportPipeline.register(junkClassifyStage);
+  postImportPipeline.register(retitleStage);
+  postImportPipeline.register(qualityStage);
+  postImportPipeline.register(topicClustersStage);
+  postImportPipeline.register(threadChainsStage);
 
   // Initialize historian agent (Z.ai GLM-5Turbo brain)
   historian = new Historian(db, aiClient, embeddingsPipeline, {
@@ -1161,6 +1822,7 @@ app.whenReady().then(() => {
   });
 
   setupAutoUpdater();
+  startAPIServer();
 });
 
 app.on('before-quit', () => {

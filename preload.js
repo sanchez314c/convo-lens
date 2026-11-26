@@ -38,6 +38,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   historianQuery: (query) => ipcRenderer.invoke('historian-query', query),
   historianGetSession: () => ipcRenderer.invoke('historian-get-session'),
   historianClearSession: () => ipcRenderer.invoke('historian-clear-session'),
+  chatSessionsList: () => ipcRenderer.invoke('chat-sessions-list'),
+  chatSessionsLoad: (id) => ipcRenderer.invoke('chat-sessions-load', id),
+  chatSessionsNew: () => ipcRenderer.invoke('chat-sessions-new'),
+  chatSessionsDelete: (id) => ipcRenderer.invoke('chat-sessions-delete', id),
+  chatSessionsRename: (id, title) => ipcRenderer.invoke('chat-sessions-rename', id, title),
   historianGetThreads: (options) => ipcRenderer.invoke('historian-get-threads', options),
   historianGetInsights: (options) => ipcRenderer.invoke('historian-get-insights', options),
   historianDismissInsight: (id) => ipcRenderer.invoke('historian-dismiss-insight', id),
@@ -102,6 +107,36 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('new-insight', handler);
   },
 
+  // ─── Duplicate Detection ─────────────────────────────────────────
+  dupScanEmbeddings: (opts) => ipcRenderer.invoke('dup-scan-embeddings', opts),
+  dupListPairs: (limit) => ipcRenderer.invoke('dup-list-pairs', limit),
+  dupDeletePair: (pairId) => ipcRenderer.invoke('dup-delete-pair', pairId),
+  dupClearType: (matchType) => ipcRenderer.invoke('dup-clear-type', matchType),
+  dupValidateText: (opts) => ipcRenderer.invoke('dup-validate-text', opts),
+  dupKeepLonger: () => ipcRenderer.invoke('dup-keep-longer'),
+  dupResolveEqual: () => ipcRenderer.invoke('dup-resolve-equal'),
+  pipelineStatus: () => ipcRenderer.invoke('pipeline-status'),
+  pipelineBackfill: (opts) => ipcRenderer.invoke('pipeline-backfill', opts),
+  pipelineSetStageEnabled: (name, enabled) => ipcRenderer.invoke('pipeline-set-stage-enabled', name, enabled),
+  pipelineRunStage: (name) => ipcRenderer.invoke('pipeline-run-stage', name),
+  pipelineRunCorpusStage: (name, opts) => ipcRenderer.invoke('pipeline-run-corpus-stage', name, opts),
+  pipelineGetClusters: () => ipcRenderer.invoke('pipeline-get-clusters'),
+  onPipelineProgress: (callback) => {
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('pipeline-progress', handler);
+    return () => ipcRenderer.removeListener('pipeline-progress', handler);
+  },
+  onDupScanProgress: (callback) => {
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('dup-scan-progress', handler);
+    return () => ipcRenderer.removeListener('dup-scan-progress', handler);
+  },
+  onDupAutoScanComplete: (callback) => {
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('dup-auto-scan-complete', handler);
+    return () => ipcRenderer.removeListener('dup-auto-scan-complete', handler);
+  },
+
   // ─── File Utilities ──────────────────────────────────────────────────
   getPathForFile: (file) => webUtils.getPathForFile(file),
 
@@ -127,6 +162,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     settingsGet: (key) => ipcRenderer.invoke('settings-get', key),
     settingsSet: (key, value) => ipcRenderer.invoke('settings-set', key, value),
     traySetEnabled: (enabled) => ipcRenderer.invoke('tray-set-enabled', enabled),
+
+    // ── API Key Management ────────────────────────────────────────────
+    apiKeysGet: () => ipcRenderer.invoke('api-keys-get'),
+    apiKeysSave: (keys) => ipcRenderer.invoke('api-keys-save', keys),
 
     // ── Import History ─────────────────────────────────────────────────
     importsGetRecent: (limit) => ipcRenderer.invoke('imports-get-recent', limit),
