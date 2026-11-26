@@ -17,9 +17,16 @@ npm run build:mac        # dmg (x64 + arm64)
 npm run build:win        # nsis installer
 ./run-source-linux.sh    # npm install if needed, then `npx electron . --no-sandbox`
 ./run-source-mac.sh      # macOS equivalent
+
+# Headless import CLI (no AI by default; refuses the live DB unless --live-i-am-sure)
+ELECTRON_RUN_AS_NODE=1 npx electron scripts/import-cli.js --db <path> \
+  --list <files.tsv> [--dry-run] [--ai] [--report <out.json>] [--create]
+# --list TSV rows: "path<TAB>format" (claude-code-jsonl, chatgpt-export,
+# chat-json, transcript, chat-html, sqlite-chat-db, leveldb-chat, opencode,
+# codex-jsonl, gemini-cli, hermes, generic-jsonl; anything else = unknown)
 ```
 
-No test suite. No linter configured. `electron-rebuild` runs as `postinstall` — required for `better-sqlite3` against the installed Electron ABI.
+Tests: `npm test` runs `node:test` suites under Electron's Node runtime (`ELECTRON_RUN_AS_NODE=1`) plus the ingest daemon's own tests. No linter configured. `electron-rebuild` runs as `postinstall` — required for `better-sqlite3` against the installed Electron ABI.
 
 ### Runtime prerequisites
 

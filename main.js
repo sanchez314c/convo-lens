@@ -95,6 +95,7 @@ const SKIP_FILENAMES = new Set([
 // ─── Late-loaded modules (after app ready) ────────────────────────────
 
 let ConvoLensDB, AIClient, ImportAgent, parsers, sourceAdapters, Historian, EmbeddingsPipeline, InsightEngine;
+let importer = null;
 
 function loadModules() {
   ConvoLensDB = require('./lib/database');
@@ -102,6 +103,7 @@ function loadModules() {
   ImportAgent = require('./lib/import-agent');
   parsers = require('./lib/parsers');
   sourceAdapters = require('./lib/source-adapters');
+  importer = require('./lib/importer');
   Historian = require('./lib/historian');
   EmbeddingsPipeline = require('./lib/embeddings');
   InsightEngine = require('./lib/insights');
@@ -398,42 +400,11 @@ async function importFilesToDB(filePaths) {
     }
 
     // Step 1.5: Skip files that are clearly not conversation data
+    // (heuristics shared with the headless import CLI via lib/importer.js)
     const content = fileResult.content;
-    if (content === null || content === undefined) {
-      console.log('[Import] Skipping empty file:', fileName);
-      continue;
-    }
-    // Empty arrays (todo files, etc.)
-    if (Array.isArray(content) && content.length === 0) {
-      console.log('[Import] Skipping empty array:', fileName);
-      continue;
-    }
-    // Skip files that are clearly not conversations based on first item type
-    const NON_CHAT_TYPES = new Set(['summary', 'debug', 'queue-operation']);
-    if (Array.isArray(content) && content.length > 0) {
-      const firstType = content[0] && content[0].type;
-      // If first item is a non-chat type, check if ANY item has user/assistant messages
-      if (NON_CHAT_TYPES.has(firstType)) {
-        const hasMessages = content.some(item =>
-          item && (item.type === 'user' || item.type === 'assistant')
-        );
-        if (!hasMessages) {
-          console.log('[Import] Skipping non-conversation file (' + firstType + '):', fileName);
-          continue;
-        }
-      }
-      // Pure file-history-snapshot files with no messages
-      if (firstType === 'file-history-snapshot' && content.length <= 2) {
-        console.log('[Import] Skipping snapshot stub:', fileName);
-        continue;
-      }
-    }
-    // Config objects (have darkMode, mcpServers, etc. — not conversations)
-    if (content && typeof content === 'object' && !Array.isArray(content) && (
-      content.darkMode !== undefined || content.mcpServers !== undefined ||
-      content.scale !== undefined || content.locale !== undefined
-    )) {
-      console.log('[Import] Skipping config file:', fileName);
+    const nonChat = importer.nonChatReason(content);
+    if (nonChat) {
+      console.log('[Import] Skipping ' + nonChat + ':', fileName);
       continue;
     }
 
@@ -465,22 +436,13 @@ async function importFilesToDB(filePaths) {
     }
 
     // Step 3: Insert each conversation into DB
-    for (const conv of conversations) {
-      try {
-        conv.filePath = filePath;
-        const result = db.insertConversation(conv);
-        if (result.inserted) {
-          inserted++;
-          newConvIds.push(result.id);
-        } else {
-          duplicates++;
-        }
-      } catch (err) {
-        errors++;
-        errorDetails.push((conv.title || 'Untitled') + ': ' + err.message);
-        console.error('DB insert error:', conv.title, err.message);
-      }
-    }
+    // (shared insert loop — same code path as the headless import CLI)
+    const insertStats = importer.insertConversations(db, conversations, { filePath });
+    inserted += insertStats.inserted;
+    duplicates += insertStats.duplicates;
+    errors += insertStats.errors;
+    errorDetails.push(...insertStats.errorDetails);
+    newConvIds.push(...insertStats.newConvIds);
   }
 
   // Step 4: Queue new conversations for AI analysis
@@ -712,31 +674,22 @@ ipcMain.handle('import-source', async (_event, sourceType, customPath) => {
       return { inserted: 0, duplicates: 0, errors: 1, errorDetails: ['Unknown source: ' + sourceType] };
     }
 
-    // Insert into DB
-    let inserted = 0, duplicates = 0, errors = 0;
-    const errorDetails = [];
-
-    for (let i = 0; i < conversations.length; i++) {
-      try {
-        const result = db.insertConversation(conversations[i]);
-        if (result.inserted) inserted++;
-        else duplicates++;
-      } catch (err) {
-        errors++;
-        if (errorDetails.length < 5) {
-          errorDetails.push((conversations[i].title || 'Untitled') + ': ' + err.message);
+    // Insert into DB (shared insert loop from lib/importer.js; errorDetails
+    // capped at 5 and the every-50 progress events preserved as before)
+    const insertStats = importer.insertConversations(db, conversations, {
+      maxErrorDetails: 5,
+      onProgress: (i, total) => {
+        if (i % 50 === 0 && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('import-progress', {
+            current: i + 1,
+            total,
+            fileName: sourceType + ' sessions'
+          });
         }
-      }
-
-      // Send progress every 50
-      if (i % 50 === 0 && mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('import-progress', {
-          current: i + 1,
-          total: conversations.length,
-          fileName: sourceType + ' sessions'
-        });
-      }
-    }
+      },
+    });
+    const inserted = insertStats.inserted, duplicates = insertStats.duplicates, errors = insertStats.errors;
+    const errorDetails = insertStats.errorDetails;
 
     const result = { inserted, duplicates, errors, errorDetails, total: inserted + duplicates + errors };
 
