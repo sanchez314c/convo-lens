@@ -1,0 +1,15 @@
+# ConvoLens ingest daemon — systemd --user timer.
+# Runs convolens-ingest.service 2 minutes after boot, then every 15 minutes.
+# Persistent=true catches up a missed boot-time run.
+
+[Unit]
+Description=Run convolens-ingest every 15 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

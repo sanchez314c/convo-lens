@@ -1,0 +1,21 @@
+# ConvoLens ingest daemon — systemd --user service (oneshot, timer-driven).
+# Install with:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now convolens-ingest.timer
+# Do NOT enable the .service directly — the .timer starts it.
+
+[Unit]
+Description=ConvoLens ingest: import Claude Code sessions into ConvoLens DB
+After=default.target
+RequiresMountsFor=/home/user/RAID
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/node /home/user/RAID/Development/Projects/portfolio/00-ACTIVE/convo-lens/ingest/convolens-ingest.js
+# Live DB (also reachable via ~/.config/ConvoLens). The daemon refuses to run if it is missing.
+Environment=CONVOLENS_DB=/home/user/RAID/Artificial-Intelligence/ConvoLens/convo-lens.db
+# Courtesy scheduling: this is a background archiver, not latency-sensitive.
+Nice=10
+IOSchedulingClass=idle
+# Never overlap with a still-running pass if the timer fires early.
+TimeoutStartSec=30min

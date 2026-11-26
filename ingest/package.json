@@ -1,0 +1,19 @@
+{
+  "name": "convolens-ingest",
+  "version": "1.0.0",
+  "description": "Standalone ingest daemon for ConvoLens (runs under system Node, not Electron)",
+  "private": true,
+  "main": "convolens-ingest.js",
+  "bin": {
+    "convolens-ingest": "./convolens-ingest.js"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.11.1"
+  },
+  "allowScripts": {
+    "better-sqlite3@12.11.1": true
+  }
+}
