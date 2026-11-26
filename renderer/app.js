@@ -838,8 +838,11 @@
       if (result.snippet) {
         var snippetEl = document.createElement('div');
         snippetEl.className = 'conv-item-snippet';
-        // FTS5 snippets come with <mark> tags already applied
-        snippetEl.innerHTML = result.snippet;
+        // FTS5 snippets are raw conversation text with <mark> tags added.
+        // Escape everything, then restore only the <mark> highlight tags.
+        snippetEl.innerHTML = escapeHtml(String(result.snippet))
+          .replace(/&lt;mark&gt;/g, '<mark>')
+          .replace(/&lt;\/mark&gt;/g, '</mark>');
         if (result.sender) {
           var senderTag = document.createElement('span');
           senderTag.className = 'snippet-sender';
@@ -1829,8 +1832,9 @@
         var keys = await window.electronAPI.apiKeysGet();
         var zaiInput = document.getElementById('apikey-zai');
         var minimaxInput = document.getElementById('apikey-minimax');
-        if (zaiInput) zaiInput.value = keys.zai || '';
-        if (minimaxInput) minimaxInput.value = keys.minimax || '';
+        // Keys are never sent to the renderer; show a masked hint instead.
+        if (zaiInput) { zaiInput.value = ''; zaiInput.placeholder = keys.zaiConfigured ? 'Set (' + keys.zai + '), type to replace' : 'Not set'; }
+        if (minimaxInput) { minimaxInput.value = ''; minimaxInput.placeholder = keys.minimaxConfigured ? 'Set (' + keys.minimax + '), type to replace' : 'Not set'; }
       } catch (err) {
         console.error('Failed to load API keys:', err);
       }

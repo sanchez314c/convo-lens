@@ -1,11 +1,41 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const fsp = fs.promises;
 
-// Load .env from project root (fallback for non-terminal launches)
-const envPath = path.join(__dirname, '.env');
-if (fs.existsSync(envPath)) {
+// Optional userData override (testing / alternate profiles). Must run before
+// app ready. Default is unchanged (~/.config/ConvoLens).
+if (process.env.CONVOLENS_USER_DATA) {
+  app.setPath('userData', path.resolve(process.env.CONVOLENS_USER_DATA));
+}
+
+// DB path: $CONVOLENS_DB, else {userData}/convo-lens.db (default unchanged).
+function resolveDbPath() {
+  if (process.env.CONVOLENS_DB) return path.resolve(process.env.CONVOLENS_DB);
+  return path.join(app.getPath('userData'), 'convo-lens.db');
+}
+
+// .env lookup: userData first (writable in packaged builds), then the
+// project root (source checkouts). Shell env always wins.
+function envFileCandidates() {
+  return [path.join(app.getPath('userData'), '.env'), path.join(__dirname, '.env')];
+}
+
+function parseEnvFile(file) {
+  const out = {};
+  if (!fs.existsSync(file)) return out;
+  for (const line of fs.readFileSync(file, 'utf-8').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) continue;
+    out[trimmed.slice(0, eqIdx).trim()] = trimmed.slice(eqIdx + 1).trim();
+  }
+  return out;
+}
+
+for (const envPath of envFileCandidates()) {
+  if (!fs.existsSync(envPath)) continue;
   const envContent = fs.readFileSync(envPath, 'utf-8');
   for (const line of envContent.split('\n')) {
     const trimmed = line.trim();
@@ -20,9 +50,12 @@ if (fs.existsSync(envPath)) {
   }
 }
 
-// Linux Electron sandbox fix
-app.commandLine.appendSwitch('no-sandbox');
-app.commandLine.appendSwitch('disable-setuid-sandbox');
+// Chromium sandbox is on by default. CONVOLENS_NO_SANDBOX=1 restores the old
+// --no-sandbox behaviour for systems where the SUID/userns sandbox fails.
+if (process.env.CONVOLENS_NO_SANDBOX === '1') {
+  app.commandLine.appendSwitch('no-sandbox');
+  app.commandLine.appendSwitch('disable-setuid-sandbox');
+}
 
 // Linux transparency flags
 app.commandLine.appendSwitch('enable-transparent-visuals');
@@ -106,7 +139,28 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
       backgroundThrottling: false
+    }
+  });
+
+  // Never open new Electron windows or navigate away from the app page.
+  // http(s)/mailto links from conversation content go to the system browser.
+  const openExternalSafe = (url) => {
+    try {
+      const u = new URL(url);
+      if (['https:', 'http:', 'mailto:'].includes(u.protocol)) shell.openExternal(u.toString());
+    } catch (_) {}
+  };
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    openExternalSafe(url);
+    return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-navigate', (e, url) => {
+    if (url !== mainWindow.webContents.getURL()) {
+      e.preventDefault();
+      openExternalSafe(url);
     }
   });
 
@@ -361,7 +415,7 @@ async function importFilesToDB(filePaths) {
       // If first item is a non-chat type, check if ANY item has user/assistant messages
       if (NON_CHAT_TYPES.has(firstType)) {
         const hasMessages = content.some(item =>
-          item && item.type === 'user' || item.type === 'assistant'
+          item && (item.type === 'user' || item.type === 'assistant')
         );
         if (!hasMessages) {
           console.log('[Import] Skipping non-conversation file (' + firstType + '):', fileName);
@@ -616,7 +670,13 @@ async function handleImportDirectory() {
 // ─── Path Security ────────────────────────────────────────────────────
 
 function isPathAllowed(filePath) {
-  const resolved = path.resolve(filePath);
+  // realpath so a symlink inside an allowed root cannot point outside it.
+  let resolved;
+  try {
+    resolved = fs.realpathSync(path.resolve(filePath));
+  } catch (_) {
+    return false;
+  }
   const allowedRoots = [
     app.getPath('userData'),
     app.getPath('temp'),
@@ -624,7 +684,11 @@ function isPathAllowed(filePath) {
     app.getPath('documents'),
     app.getPath('desktop'),
   ];
-  return allowedRoots.some(root => resolved.startsWith(path.resolve(root) + path.sep) || resolved === path.resolve(root));
+  return allowedRoots.some((root) => {
+    let r;
+    try { r = fs.realpathSync(root); } catch (_) { r = path.resolve(root); }
+    return resolved.startsWith(r + path.sep) || resolved === r;
+  });
 }
 
 // ─── IPC: Source Adapters ─────────────────────────────────────────────
@@ -1426,24 +1490,42 @@ ipcMain.handle('tray-set-enabled', async (_event, enabled) => {
 
 // ─── IPC: API Key Management ─────────────────────────────────────────
 
+// Never hand plaintext keys to the renderer: only whether one is set plus a
+// masked tail for display.
+function maskKey(v) {
+  if (!v) return '';
+  return v.length > 8 ? '\u2022\u2022\u2022\u2022' + v.slice(-4) : '\u2022\u2022\u2022\u2022';
+}
+
 ipcMain.handle('api-keys-get', async () => {
   return {
-    zai: process.env.ZAI_API_KEY || '',
-    minimax: process.env.MINIMAX_API_KEY || '',
+    zai: maskKey(process.env.ZAI_API_KEY),
+    minimax: maskKey(process.env.MINIMAX_API_KEY),
+    zaiConfigured: !!process.env.ZAI_API_KEY,
+    minimaxConfigured: !!process.env.MINIMAX_API_KEY,
   };
 });
 
 ipcMain.handle('api-keys-save', async (_event, keys) => {
   try {
-    const envFile = path.join(__dirname, '.env');
-    const lines = [];
-    if (keys.zai !== undefined) lines.push(`ZAI_API_KEY=${keys.zai}`);
-    if (keys.minimax !== undefined) lines.push(`MINIMAX_API_KEY=${keys.minimax}`);
-    fs.writeFileSync(envFile, lines.join('\n') + '\n', 'utf-8');
+    keys = keys || {};
+    // Writable location (the asar is read-only in packaged builds). Merge with
+    // existing contents; empty or masked values mean "leave unchanged".
+    const envFile = path.join(app.getPath('userData'), '.env');
+    const current = parseEnvFile(envFile);
+    const updates = {};
+    const isReal = (v) => typeof v === 'string' && v.trim() && !v.includes('\u2022') && !/[\r\n]/.test(v);
+    if (isReal(keys.zai)) updates.ZAI_API_KEY = keys.zai.trim();
+    if (isReal(keys.minimax)) updates.MINIMAX_API_KEY = keys.minimax.trim();
+    if (Object.keys(updates).length === 0) return { ok: true, unchanged: true };
+    const merged = { ...current, ...updates };
+    const body = Object.entries(merged).map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
+    fs.mkdirSync(path.dirname(envFile), { recursive: true });
+    fs.writeFileSync(envFile, body, { encoding: 'utf-8', mode: 0o600 });
+    fs.chmodSync(envFile, 0o600);
 
     // Update process.env so current session picks them up immediately
-    if (keys.zai !== undefined) process.env.ZAI_API_KEY = keys.zai;
-    if (keys.minimax !== undefined) process.env.MINIMAX_API_KEY = keys.minimax;
+    Object.assign(process.env, updates);
 
     return { ok: true };
   } catch (err) {
@@ -1579,13 +1661,14 @@ const API_PORT = 18792;
 function startAPIServer() {
   const server = http.createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json');
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
-    if (req.method === 'OPTIONS') {
-      res.writeHead(200);
-      res.end();
+    // Local tools only. No CORS headers, and reject anything a web page could
+    // send: requests carrying an Origin header (cross-site fetch) or a Host
+    // other than loopback (DNS rebinding).
+    const host = String(req.headers.host || '').replace(/:\d+$/, '');
+    if (req.headers.origin || !['127.0.0.1', 'localhost', '[::1]'].includes(host)) {
+      res.writeHead(403);
+      res.end(JSON.stringify({ error: 'forbidden' }));
       return;
     }
 
@@ -1700,7 +1783,14 @@ function startAPIServer() {
   function readBody(req) {
     return new Promise((resolve, reject) => {
       let data = '';
-      req.on('data', chunk => { data += chunk; });
+      const MAX_BODY = 1024 * 1024; // 1 MB
+      req.on('data', chunk => {
+        data += chunk;
+        if (data.length > MAX_BODY) {
+          reject(new Error('request body too large'));
+          req.destroy();
+        }
+      });
       req.on('end', () => resolve(data));
       req.on('error', reject);
     });
@@ -1721,7 +1811,8 @@ app.whenReady().then(() => {
   loadModules();
 
   // Initialize database
-  const dbPath = path.join(app.getPath('userData'), 'convo-lens.db');
+  const dbPath = resolveDbPath();
+  console.log('[DB] Using', dbPath);
   db = new ConvoLensDB(dbPath);
 
   // Initialize AI client (default: MiniMax M2.7)

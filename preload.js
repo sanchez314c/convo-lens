@@ -11,7 +11,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // ─── Individual File Operations ────────────────────────────────────
   getFileContent: (filePath) => ipcRenderer.invoke('get-file-content', filePath),
-  parsePdf: (filePath) => ipcRenderer.invoke('parse-pdf', filePath),
   importDroppedPaths: (paths) => ipcRenderer.invoke('import-dropped-paths', paths),
 
   // ─── Database Queries ─────────────────────────────────────────────
