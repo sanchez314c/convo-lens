@@ -15,7 +15,8 @@
 // --list is a TSV, one row per file: "path<TAB>format". Format is one of the
 // harvest formats: claude-code-jsonl, chatgpt-export, chat-json, transcript,
 // chat-html, sqlite-chat-db, leveldb-chat, opencode, codex-jsonl, gemini-cli,
-// hermes, generic-jsonl. Any other value is treated as unknown and skipped.
+// hermes, generic-jsonl, jsonl-chat, anthropic-export, librechat, openwebui,
+// grok-export. Any other value is treated as unknown and skipped.
 // Relative paths are resolved against the current working directory.
 //
 // Routing goes through lib/importer.js, which calls the existing
@@ -99,7 +100,8 @@ Options:
 
 Formats: claude-code-jsonl chatgpt-export chat-json transcript chat-html
 sqlite-chat-db leveldb-chat opencode codex-jsonl gemini-cli hermes
-generic-jsonl (anything else: treated as unknown, skipped unless --ai)
+generic-jsonl jsonl-chat anthropic-export librechat openwebui grok-export
+(anything else: treated as unknown, skipped unless --ai)
 `);
 }
 
@@ -301,9 +303,13 @@ async function runImport(opts) {
           const would = db.wouldInsert(conv);
           if (would.insert) {
             conversations.inserted++;
-            messages += Array.isArray(conv.messages) ? conv.messages.length : 0;
+            s.conversationsInserted++;
+            const n = Array.isArray(conv.messages) ? conv.messages.length : 0;
+            messages += n;
+            s.messages += n;
           } else {
             conversations.duplicate++;
+            s.conversationsDuplicate++;
           }
         } catch (err) {
           totals.errored++;

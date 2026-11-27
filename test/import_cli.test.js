@@ -343,8 +343,10 @@ test('unknown format and parser-less formats are skipped with reasons', (t) => {
   assert.equal(report.skipped.length, 3);
   const reasons = new Map(report.skipped.map((s) => [s.format, s.reason]));
   assert.equal(reasons.get('totally-unknown-format'), 'no deterministic parser for format "totally-unknown-format"');
-  assert.equal(reasons.get('chat-html'), 'no deterministic parser for format "chat-html"');
-  assert.equal(reasons.get('sqlite-chat-db'), 'no deterministic parser for format "sqlite-chat-db"');
+  // chat-html and sqlite-chat-db now have deterministic parsers; these
+  // fixtures are content the parsers correctly refuse to guess at.
+  assert.equal(reasons.get('chat-html'), 'no recognizable chat turns in HTML');
+  assert.match(reasons.get('sqlite-chat-db'), /^cannot (open|read) as SQLite database/);
 
   const db = new ConvoLensDB(dbPath);
   const n = db._db.prepare('SELECT COUNT(*) n FROM conversations').get().n;
