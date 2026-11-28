@@ -65,6 +65,7 @@ function parseArgs(argv) {
     if (a === '--db') args.db = argv[++i];
     else if (a === '--list') args.list = argv[++i];
     else if (a === '--dry-run') args.dryRun = true;
+    else if (a === '--strict') args.strict = true;
     else if (a === '--ai') args.ai = true;
     else if (a === '--report') args.report = argv[++i];
     else if (a === '--create') args.create = true;
@@ -95,6 +96,7 @@ Options:
                      deterministic parser (makes AI API calls!)
   --report <path>    Write a JSON report
   --create           Create the DB if it does not exist (default: refuse)
+  --strict          Keep only conversations with both a person and an assistant message
   --live-i-am-sure   Override the live-DB refusal (you almost never want this)
   --help             This text
 
@@ -145,6 +147,7 @@ async function runImport(opts) {
   }
 
   const dryRun = !!opts.dryRun;
+  const strict = !!opts.strict;
   const dbExists = fs.existsSync(opts.db);
   if (!dbExists && !opts.create) {
     throw new Error(`DB not found: ${opts.db} (pass --create to make a new one)`);
@@ -293,6 +296,19 @@ async function runImport(opts) {
       skipped.push({ path: row.path, format: row.format, reason: parsed.skipped });
       filesProcessed++;
       continue;
+    }
+
+    if (strict) {
+      const before = parsed.conversations.length;
+      parsed.conversations = parsed.conversations.filter(importer.isRealChat);
+      if (parsed.conversations.length === 0) {
+        totals.skipped++;
+        s.skipped++;
+        skipped.push({ path: row.path, format: row.format,
+          reason: 'strict: no conversation with both person and assistant messages (' + before + ' parsed)' });
+        filesProcessed++;
+        continue;
+      }
     }
 
     // ── Insert (or count, in dry-run) ────────────────────────────────────
