@@ -1,5 +1,23 @@
 # ConvoLens Changelog
 
+## v6.1.3 (window fix) - 2026-12-11 22:56
+
+### Window Chrome by Desktop (Hyprland compositor vs app-drawn)
+- New `lib/windowChrome.js`: `detectWindowChrome` (Hyprland via `HYPRLAND_INSTANCE_SIGNATURE` or `XDG_CURRENT_DESKTOP` → 'compositor'; everything else → 'app'), `usesAppDrawnResize` (Linux/Windows with app chrome), `needsX11ForAppResize`.
+- `preload.js` exposes `windowChrome` (inline mirror of the detection — sandboxed preloads can't require local files).
+- `renderer/resize-handles.js` (new) adds `html.compositor-chrome` on Hyprland; `renderer/styles.css` removes the margin/shadow under that class (the window IS the panel).
+- App chrome (GNOME, KDE, Windows, macOS): 40px transparent body margin with a `body::before` rounded shadow (radius = `--nn-border-radius`, 12px), layered so it fades inside the margin and never clips square.
+
+### App-drawn resize
+- New `lib/windowResize.js`: `resizedBounds` (edge-drag math, min 900×600), `sanitizeBounds` (renderer IPC validation), `MIN_WINDOW_SIZE`.
+- `renderer/resize-handles.js`: grab strips on all 4 edges + 4 corners at the visible panel edge, correct cursors, pointer-capture drag with rAF throttle, driving new IPC `window-get-bounds` / `window-set-bounds` (validated + clamped in main).
+- `main.js`: `resizable: false` + `minWidth`/`minHeight` (900×600) where the app draws its own resize (Linux non-Hyprland, Windows); `ozone-platform=x11` (XWayland) appended before ready on non-Hyprland Linux; macOS keeps native resize.
+
+### Hyprland window controls
+- New `lib/hyprlandWindowControls.js`: minimize/maximize via the desktop's own commands addressed to this window (matched by main-process pid in `hyprctl clients -j`): `hl.dsp.window.fullscreen` Lua dispatcher with classic `fullscreen 1` fallback; Omarchy's `omarchy-hyprland-window-minimize` with `special:minimized` workspace fallback. All paths resolve false → Electron fallback.
+- `main.js` `window-minimize`/`window-maximize` handlers try the compositor controls first on Hyprland.
+- Tests: `test/windowChrome.test.js`, `test/windowResize.test.js`, `test/hyprlandWindowControls.test.js` (17 new tests, 77 total pass).
+
 ## v6.1.3 - 2026-04-21 22:08
 
 ### Dup Scan — Raised Default Threshold (0.95 → 0.99)

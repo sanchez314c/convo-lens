@@ -61,6 +61,23 @@ if (process.env.CONVOLENS_NO_SANDBOX === '1') {
 app.commandLine.appendSwitch('enable-transparent-visuals');
 app.commandLine.appendSwitch('disable-gpu-compositing');
 
+// ─── Window chrome detection ──────────────────────────────────────────
+// Hyprland draws the frameless window's edge and shadow itself (compositor chrome);
+// everywhere else the renderer draws an app-drawn rounded shadow inside a transparent
+// margin. Native Wayland cannot move a window, so desktops that need app-drawn resize
+// (GNOME, KDE...) run through XWayland instead. Must run before app ready.
+const { detectWindowChrome, usesAppDrawnResize, needsX11ForAppResize } = require('./lib/windowChrome');
+const { sanitizeBounds, MIN_WINDOW_SIZE } = require('./lib/windowResize');
+const { HyprlandWindowControls } = require('./lib/hyprlandWindowControls');
+const windowChrome = detectWindowChrome(process.platform, process.env);
+if (needsX11ForAppResize(process.platform, process.env)) {
+  app.commandLine.appendSwitch('ozone-platform', 'x11');
+}
+// Hyprland ignores Electron's minimize()/maximize(); use the desktop's own commands,
+// addressed to this window. Resolves false on failure so callers fall back to Electron.
+const hyprlandControls =
+  windowChrome === 'compositor' ? new HyprlandWindowControls(null, process.pid) : null;
+
 let mainWindow = null;
 let db = null;
 let aiClient = null;
@@ -137,6 +154,11 @@ function createWindow() {
     transparent: true,
     hasShadow: false,
     backgroundColor: '#00000000',
+    minWidth: MIN_WINDOW_SIZE.width,
+    minHeight: MIN_WINDOW_SIZE.height,
+    // App-drawn chrome: the system border sits in the transparent margin, so the
+    // renderer's own grab strips on the visible edge do the resizing instead.
+    resizable: !usesAppDrawnResize(process.platform, windowChrome),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -1508,14 +1530,29 @@ ipcMain.handle('get-versions', async () => {
 
 // ─── IPC: Window Controls ─────────────────────────────────────────
 
-ipcMain.on('window-minimize', () => {
+ipcMain.on('window-minimize', async () => {
+  if (hyprlandControls && (await hyprlandControls.minimize().catch(() => false))) return;
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.minimize();
 });
 
-ipcMain.on('window-maximize', () => {
+ipcMain.on('window-maximize', async () => {
+  if (hyprlandControls && (await hyprlandControls.toggleMaximize().catch(() => false))) return;
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.isMaximized() ? mainWindow.unmaximize() : mainWindow.maximize();
   }
+});
+
+// App-drawn resize (see lib/windowResize.js): the renderer's grab strips ask for
+// the window bounds and push new ones, validated and clamped to the minimum size.
+ipcMain.handle('window-get-bounds', () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  return mainWindow.getBounds();
+});
+
+ipcMain.handle('window-set-bounds', (value) => {
+  const bounds = sanitizeBounds(value, MIN_WINDOW_SIZE);
+  if (bounds && mainWindow && !mainWindow.isDestroyed()) mainWindow.setBounds(bounds);
+  return bounds;
 });
 
 ipcMain.on('window-close', () => {

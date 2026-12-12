@@ -101,6 +101,39 @@ body {
   -moz-osx-font-smoothing: grayscale;
 }
 
+/* App-drawn chrome (GNOME, KDE, Windows, macOS): float gap so the shadow halo is
+   never clipped square — must exceed the shadow extent (~38px). */
+body {
+  padding: 40px;
+  box-sizing: border-box;
+}
+
+/* The panel edge itself: soft rounded shadow, radius = the panel corner. */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 40px;
+  border-radius: var(--nn-border-radius);
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.30),
+    0 6px 14px -2px rgba(0, 0, 0, 0.32),
+    0 14px 30px -6px rgba(0, 0, 0, 0.38);
+  pointer-events: none;
+  z-index: -1;
+}
+
+/* Compositor chrome (Hyprland, detected via preload's windowChrome): the window IS
+   the panel. The compositor rounds the corners and draws the shadow outside the
+   window, so the resize grab sits on the visible edge. A transparent CSS margin
+   would push the grab zone 40px outside. */
+html.compositor-chrome body {
+  padding: 0;
+}
+
+html.compositor-chrome body::before {
+  display: none;
+}
+
 button {
   font-family: inherit;
   cursor: pointer;

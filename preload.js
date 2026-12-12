@@ -1,6 +1,16 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
+// Mirror of lib/windowChrome.js detectWindowChrome() — sandboxed preloads cannot
+// require local files, so keep the two in sync (tests cover the lib copy).
+const windowChrome =
+  process.platform !== 'linux'
+    ? 'app'
+    : process.env.HYPRLAND_INSTANCE_SIGNATURE || /\bhyprland\b/i.test(process.env.XDG_CURRENT_DESKTOP || '')
+      ? 'compositor'
+      : 'app';
+
 contextBridge.exposeInMainWorld('electronAPI', {
+  windowChrome,
   // ─── Source Adapters ────────────────────────────────────────────────
   getImportSources: () => ipcRenderer.invoke('get-import-sources'),
   importSource: (sourceType, customPath) => ipcRenderer.invoke('import-source', sourceType, customPath),
@@ -143,6 +153,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   windowMinimize: () => ipcRenderer.send('window-minimize'),
   windowMaximize: () => ipcRenderer.send('window-maximize'),
   windowClose: () => ipcRenderer.send('window-close'),
+  windowGetBounds: () => ipcRenderer.invoke('window-get-bounds'),
+  windowSetBounds: (bounds) => ipcRenderer.invoke('window-set-bounds', bounds),
 
   // ─── Platform Info ─────────────────────────────────────────────────
   platform: process.platform,
