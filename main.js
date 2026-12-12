@@ -59,7 +59,6 @@ if (process.env.CONVOLENS_NO_SANDBOX === '1') {
 
 // Linux transparency flags
 app.commandLine.appendSwitch('enable-transparent-visuals');
-app.commandLine.appendSwitch('disable-gpu-compositing');
 
 // ─── Window chrome detection ──────────────────────────────────────────
 // Hyprland draws the frameless window's edge and shadow itself (compositor chrome);
@@ -70,6 +69,11 @@ const { detectWindowChrome, usesAppDrawnResize, needsX11ForAppResize } = require
 const { sanitizeBounds, MIN_WINDOW_SIZE } = require('./lib/windowResize');
 const { HyprlandWindowControls } = require('./lib/hyprlandWindowControls');
 const windowChrome = detectWindowChrome(process.platform, process.env);
+// disable-gpu-compositing keeps transparency working on non-Hyprland desktops, but on
+// native Wayland (Hyprland) it can stop a frameless window ever compositing a frame.
+if (windowChrome !== 'compositor') app.commandLine.appendSwitch('disable-gpu-compositing');
+// Renderer dies at startup where /dev/shm is restricted.
+if (process.platform === 'linux') app.commandLine.appendSwitch('disable-dev-shm-usage');
 if (needsX11ForAppResize(process.platform, process.env)) {
   app.commandLine.appendSwitch('ozone-platform', 'x11');
 }
@@ -77,6 +81,14 @@ if (needsX11ForAppResize(process.platform, process.env)) {
 // addressed to this window. Resolves false on failure so callers fall back to Electron.
 const hyprlandControls =
   windowChrome === 'compositor' ? new HyprlandWindowControls(null, process.pid) : null;
+
+// Ctrl+= / Ctrl+- / Ctrl+0 zoom on every surface (window, BrowserView, webview).
+const { attachZoomShortcuts } = require('./lib/zoomShortcuts');
+app.on('web-contents-created', (_e, contents) => {
+  if (['window', 'browserView', 'webview'].includes(contents.getType())) {
+    attachZoomShortcuts(contents, process.platform);
+  }
+});
 
 let mainWindow = null;
 let db = null;
@@ -148,8 +160,8 @@ let postImportPipeline = null;
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 1400,
-    height: 1473,
+    width: 1600,
+    height: 900,
     frame: false,
     transparent: true,
     hasShadow: false,
@@ -164,6 +176,8 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // Chrome mode computed here from the real env; the preload reads it from argv.
+      additionalArguments: [`--window-chrome=${windowChrome}`],
       webSecurity: true,
       backgroundThrottling: false
     }
@@ -1549,7 +1563,7 @@ ipcMain.handle('window-get-bounds', () => {
   return mainWindow.getBounds();
 });
 
-ipcMain.handle('window-set-bounds', (value) => {
+ipcMain.handle('window-set-bounds', (_event, value) => {
   const bounds = sanitizeBounds(value, MIN_WINDOW_SIZE);
   if (bounds && mainWindow && !mainWindow.isDestroyed()) mainWindow.setBounds(bounds);
   return bounds;

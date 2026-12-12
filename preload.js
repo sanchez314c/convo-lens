@@ -2,8 +2,10 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 // Mirror of lib/windowChrome.js detectWindowChrome() — sandboxed preloads cannot
 // require local files, so keep the two in sync (tests cover the lib copy).
-const windowChrome =
-  process.platform !== 'linux'
+const chromeArg = process.argv.find((a) => a.startsWith('--window-chrome='));
+const windowChrome = chromeArg
+  ? chromeArg.slice('--window-chrome='.length)
+  : process.platform !== 'linux'
     ? 'app'
     : process.env.HYPRLAND_INSTANCE_SIGNATURE || /\bhyprland\b/i.test(process.env.XDG_CURRENT_DESKTOP || '')
       ? 'compositor'
