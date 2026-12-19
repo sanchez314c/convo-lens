@@ -53,3 +53,4 @@ archive/
 
 # Local backups
 *.backup.*
+!.env.example
